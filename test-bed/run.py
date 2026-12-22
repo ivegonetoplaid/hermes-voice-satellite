@@ -18,6 +18,7 @@ COMPONENTS = Path('firmware/esp32/components')
 SESSION = COMPONENTS / 'wyoming_session/wyoming_session.c'
 SUPERVISOR = COMPONENTS / 'gateway_supervisor/gateway_supervisor.c'
 LIVE = Path('satellite_gateway/live.py')
+END = Path('satellite_gateway/live_end.py')
 FAULTS = (
     ('wake', SESSION, 'session->paused = 0;', 'session->paused = 0; session->streaming = 1;', 'classic_turn'),
     ('wake', SESSION, 'session->streaming = 1;', 'session->streaming = 0;', 'classic_turn'),
@@ -34,6 +35,12 @@ FAULTS = (
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if chunk.audio:', 'idle'),
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if False:', 'speech_extends_call'),
     ('call', LIVE, 'self.audible_until = self.output_until', 'self.idle_at = self.output_until + IDLE_SECONDS', 'idle'),
+    ('call', END, '"store": False', '"store": True', 'dismissal'),
+    ('call', END, 'if not CLOSING.fullmatch(" ".join(words)):', 'if not words:', 'duplex'),
+    ('call', END, 'if decision == {**asdict(evidence), "intent": intent.value}:',
+     'if decision.get("intent") == intent.value:', 'refused_decisions'),
+    ('call', END, 'if intent is not None and self.pending is pending and not self.text:',
+     'if intent is not None:', 'late_decision'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 
@@ -47,7 +54,7 @@ def protected_methods():
         path = Path(file)
         if path == GATEWAY:
             methods.append(function.removesuffix('()').replace('.', 'ǁ'))
-        elif path not in (SESSION, SUPERVISOR, LIVE) or function.removesuffix(')') not in path.read_text():
+        elif path not in (SESSION, SUPERVISOR, LIVE, END) or function.removesuffix(')') not in path.read_text():
             raise ValueError(f'unknown target: {line}')
     if not methods:
         raise ValueError('no gateway mutation targets')

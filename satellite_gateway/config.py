@@ -124,6 +124,8 @@ SATELLITE_PORT = int(_cfg("VOICE_SATELLITE_PORT", "10700"))
 # is not the trusted-network override, and device-side cutover. See issue #61.
 REGISTRY_ENABLED = _cfg("VOICE_REGISTRY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
 CONTINUOUS_AUDIO = _cfg("VOICE_CONTINUOUS_AUDIO", "").strip() == "1"
+LIVE_END_PORT = _cfg("VOICE_LIVE_END_PORT", "").strip()
+LIVE_END_MODEL = _cfg("VOICE_LIVE_END_MODEL", "").strip()
 REGISTRY_HOST = _cfg("VOICE_REGISTRY_HOST", "127.0.0.1")
 REGISTRY_PORT = int(_cfg("VOICE_REGISTRY_PORT", "10701"))
 # reject = refuse a second connection from a device that is already connected; replace = close the old one

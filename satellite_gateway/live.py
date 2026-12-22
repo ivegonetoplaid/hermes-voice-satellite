@@ -15,10 +15,13 @@ from wyoming.wake import Detection
 
 from satellite_gateway.config import SILERO_THRESHOLD
 from satellite_gateway.lease import LeasedSatellite, LiveWake
+from satellite_gateway.live_end import EndCheck, EndRequest, LocalClassifier
 from satellite_gateway.silero_vad import SileroVad
 
 PRIMARY = "wss://api.openai.com/v1/live/sessions"
 RATE = 16000
+FRAME_BYTES = 640
+PLAYOUT_SECONDS = 4
 IDLE_SECONDS = 60
 # Live has no output-done event. Leave a quiet interval for the last audio deltas.
 FAREWELL_GAP = 1.0
@@ -31,17 +34,15 @@ class State(Enum):
     CLOSED = auto()
 
 
-class EndRequest(Enum):
-    HANG_UP = auto()
-    FAREWELL = auto()
-
-
 class LiveCall:
-    def __init__(self, lease: LeasedSatellite):
+    def __init__(self, lease: LeasedSatellite, classifier: LocalClassifier | None = None):
         self.lease = lease
+        self.classifier = classifier
+        self.end_check: EndCheck | None = None
         self.clock = time.monotonic
         self.state = State.STARTED
         self.mic = asyncio.Queue[bytes](maxsize=400)
+        self.speaker = asyncio.Queue[bytes | None](maxsize=PLAYOUT_SECONDS * RATE * 2 // FRAME_BYTES)
         self.played = asyncio.Event()
         self.speaking = False
         self.paused = False
@@ -127,6 +128,8 @@ class LiveCall:
                     continue
                 if vad.is_speech(chunk.audio, RATE):
                     self.idle_at = self.last_mic + IDLE_SECONDS
+                    if self.end_check:
+                        self.end_check.caller_spoke()
                 self.mic.put_nowait(chunk.audio)
         raise ConnectionError("microphone stream ended")
 
@@ -136,12 +139,17 @@ class LiveCall:
                 ws = await client.ws_connect(PRIMARY, heartbeat=2, headers={
                     "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
                 })
+                instructions = ("Converse directly. Say a short goodbye when dismissed. "
+                                "Thanks alone does not mean the caller is finished.")
+                if self.classifier:
+                    instructions += (" Delegation policy: The backend can only end this call. Delegate once "
+                                     "when the caller explicitly dismisses you or says a natural farewell. "
+                                     "Never delegate ordinary conversation, quoted words, or gratitude alone.")
                 await ws.send_json({"type": "session.start", "session": {
                     "model": "gpt-live-1.2", "store": False,
                     "audio": {"format": {"type": "audio/pcm", "rate": RATE}},
                     "delegation": {"type": "client"},
-                    "instructions": "Converse directly. Say a short goodbye when dismissed. "
-                                    "Thanks alone does not mean the caller is finished.",
+                    "instructions": instructions,
                 }})
                 ready = await ws.receive_json()
                 if (ready.get("type") != "session.started" or self.lease.eof
@@ -149,24 +157,33 @@ class LiveCall:
                     raise ConnectionError("live start failed")
             self.state = State.ACTIVE
             self.idle_at = self.clock() + IDLE_SECONDS
-            tasks = [asyncio.create_task(self._upload(ws)), asyncio.create_task(self._play(ws)),
-                     asyncio.create_task(self._watch(wake))]
-            try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            match ready:
+                case {"session": {"id": str(call_id)}} if self.classifier and call_id.strip():
+                    self.end_check = EndCheck(call_id, self.classifier)
             async with asyncio.TaskGroup() as group:
-                drain = group.create_task(self._drain())
+                player = group.create_task(self._play())
+                await self._stream(client, ws, wake)
+                drain = group.create_task(self._drain(player))
                 if self.end_requested:
                     await asyncio.wait({drain}, timeout=self.idle_at - self.clock())
                 async with asyncio.timeout(3):
                     await ws.send_json({"type": "session.close"})
                     while (await ws.receive_json()).get("type") != "session.closed":
                         pass
+
+    async def _stream(self, client: aiohttp.ClientSession, ws: aiohttp.ClientWebSocketResponse, wake: LiveWake) -> None:
+        tasks = [asyncio.create_task(self._upload(ws)), asyncio.create_task(self._read(ws)),
+                 asyncio.create_task(self._watch(wake))]
+        if self.end_check:
+            tasks.append(asyncio.create_task(self.end_check.run(client, self.request_end)))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _upload(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
@@ -176,33 +193,38 @@ class LiveCall:
                     await ws.send_json({"type": "session.input_audio.append",
                                         "audio": base64.b64encode(pcm).decode("ascii")})
 
-    async def _play(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        rate, width, channels = self.lease.out_format()
-        converter = AudioChunkConverter(rate, width, channels)
+    async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
             event = await ws.receive_json()
             if event.get("type") in ("error", "session.closed"):
                 raise ConnectionError("live session ended")
             if event.get("type") != "session.output_audio.delta":
+                if self.end_check and self.state is State.ACTIVE:
+                    self.end_check.receive(event)
                 continue
             pcm = base64.b64decode(event["delta"], validate=True)
             if not pcm or len(pcm) % 2:
                 raise ValueError("invalid live audio")
+            for pos in range(0, len(pcm), FRAME_BYTES):
+                await self.speaker.put(pcm[pos:pos + FRAME_BYTES])
+
+    async def _play(self) -> None:
+        rate, width, channels = self.lease.out_format()
+        converter = AudioChunkConverter(rate, width, channels)
+        while (part := await self.speaker.get()) is not None:
             if not self.speaking:
                 await self.lease.send(AudioStart(rate, width, channels).event())
                 self.speaking = True
             # Pace bursts at the speaker clock. Keep at most 100 ms ahead of the device.
-            for pos in range(0, len(pcm), 640):
-                part = pcm[pos:pos + 640]
-                delay = self.output_until - self.clock() - 0.1
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                chunk = converter.convert(AudioChunk(RATE, 2, 1, part))
-                self.output_until = max(self.clock(), self.output_until) + len(part) / (2 * RATE)
-                if any(part):
-                    self.audible_until = self.output_until
-                async with asyncio.timeout(2):
-                    await self.lease.send(chunk.event())
+            delay = self.output_until - self.clock() - 0.1
+            if delay > 0:
+                await asyncio.sleep(delay)
+            chunk = converter.convert(AudioChunk(RATE, 2, 1, part))
+            self.output_until = max(self.clock(), self.output_until) + len(part) / (2 * RATE)
+            if any(part):
+                self.audible_until = self.output_until
+            async with asyncio.timeout(2):
+                await self.lease.send(chunk.event())
 
     async def _watch(self, wake: LiveWake) -> None:
         sequence = 1
@@ -231,12 +253,14 @@ class LiveCall:
         while self.clock() < min(limit, max(requested, self.audible_until) + FAREWELL_GAP):
             await asyncio.sleep(0.05)
 
-    async def _drain(self) -> None:
+    async def _drain(self, player: asyncio.Task[None]) -> None:
         async with asyncio.timeout(2):
             await self._pause()
-        if self.speaking:
-            self.played.clear()
-            async with asyncio.timeout(4):
+        async with asyncio.timeout(PLAYOUT_SECONDS):
+            await self.speaker.put(None)
+            await player
+            if self.speaking:
+                self.played.clear()
                 await self.lease.send(AudioStop().event())
                 self.speaking = False
                 await self.played.wait()
