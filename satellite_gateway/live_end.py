@@ -128,7 +128,7 @@ class EndCheck:
     def receive(self, event: dict) -> None:
         match event:
             case {"type": "session.input_transcript.delta", "delta": str(text), "start_ms": start, "end_ms": end}:
-                if type(start) is int and type(end) is int and 0 <= start < end and end > self.end_ms:
+                if type(start) is int and type(end) is int and 0 <= start < end:
                     self._append(start, end, text)
             case {"type": "session.delegation.created", "offset_ms": offset,
                   "delegation": {"target": "client", "type": "delegation", "id": str(key)}}:
@@ -144,6 +144,10 @@ class EndCheck:
                 self.ready.set()
 
     def _append(self, start: int, end: int, text: str) -> None:
+        if end < self.end_ms or (end == self.end_ms and not self.text):
+            self.pending = None
+            self.text = ""
+            return
         if start - self.end_ms > 1000:
             self.text = ""
         self.text = (self.text + text)[:MAX_QUOTE + 1]
