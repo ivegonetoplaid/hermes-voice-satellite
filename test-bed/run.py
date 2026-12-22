@@ -20,10 +20,14 @@ SUPERVISOR = COMPONENTS / 'gateway_supervisor/gateway_supervisor.c'
 FAULTS = (
     ('wake', SESSION, 'session->paused = 0;', 'session->paused = 0; session->streaming = 1;', 'classic_turn'),
     ('wake', SESSION, 'session->streaming = 1;', 'session->streaming = 0;', 'classic_turn'),
-    ('stop', SESSION, 'if (!result) session->streaming = 0;', 'if (!result) session->streaming = 1;', 'classic_turn'),
+    ('stop', SESSION, 'session->streaming = 0;', 'session->streaming = 1;', 'classic_turn'),
     ('stop', SESSION, '"pause-satellite"', '"ignored-pause"', 'classic_turn'),
     ('stop', SESSION, '>= WY_STREAM_MAX_FRAMES', '> WY_STREAM_MAX_FRAMES', 'missing_transcript'),
     ('disconnect', SUPERVISOR, 's->streaming = 0;', 's->streaming = 1;', 'eof'),
+    ('live', SESSION, 'reply[2] == 0', 'reply[1] == 0', 'mute'),
+    ('live', SESSION, '!local || now', 'local < 0 || now', 'mute'),
+    ('live', SESSION, 'now >= s->expires_us', 'now > s->expires_us', 'expiry'),
+    ('live', SESSION, '!strcmp(text->valuestring, expected)', '1', 'expiry'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 
@@ -90,6 +94,8 @@ def firmware_faults(tree):
             raise ValueError(f'cannot uniquely place fault in {file}: {old}')
         path.write_text(source.replace(old, new))
         case = f'test-bed/test_classic.py::ClassicTests::test_{test}'
+        if spot == 'live':
+            case = f'test-bed/test_continuous.py::LeaseTests::test_{test}'
         result = run(tree, '-m', 'pytest', '-q', '--junitxml=fault.xml', case)
         path.write_text(source)
         failure = ElementTree.parse(tree / 'fault.xml').find('.//failure')

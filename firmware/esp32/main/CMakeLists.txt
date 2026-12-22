@@ -9,3 +9,8 @@ idf_component_register(SRCS "main.c" "provisioning_console.c" "usb_wyoming.c" "w
              nvs_flash esp_driver_usb_serial_jtag esp_hw_support esp_timer esp_wifi esp_netif esp_event lwip
              mbedtls esp_partition esp_app_format esp_driver_i2s esp_driver_i2c esp_driver_gpio wy_wake wy_mww
                wy_led)
+
+option(CONTINUOUS_AUDIO "Allow the gateway to lease local wakes on an XVF3800" OFF)
+if(CONTINUOUS_AUDIO)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE CONTINUOUS_AUDIO=1)
+endif()

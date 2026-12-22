@@ -21,10 +21,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from dataclasses import dataclass
 from typing import Optional
 
 from wyoming.audio import AudioChunk
 from wyoming.event import Event
+from wyoming.ping import Ping, Pong
+from wyoming.wake import Detection
 
 from satellite_gateway.registry import SatelliteConnection
 from satellite_gateway.satellite import SatelliteClient
@@ -38,10 +41,20 @@ _LOGGER = logging.getLogger(__name__)
 PARKED_MAX_EVENTS = 2048   # ~2 minutes of 100 ms chunks, far past any arbitration window
 
 
+@dataclass(frozen=True)
+class LiveWake:
+    wake_id: int
+    generation: int
+
+    def renewal(self, sequence: int) -> Ping:
+        return Ping(text=f"live:{self.wake_id}:{sequence}")
+
+
 class LeasedSatellite(SatelliteClient):
     """A satellite we did not dial: a device that dialled us and is leased to this conversation."""
 
-    def __init__(self, connection: SatelliteConnection, *, log_events: bool = True) -> None:
+    def __init__(self, connection: SatelliteConnection, *, log_events: bool = True,
+                 continuous: bool = False) -> None:
         peer_host, _, peer_port = (connection.peer or "").rpartition(":")
         try:
             port = int(peer_port)
@@ -52,6 +65,9 @@ class LeasedSatellite(SatelliteClient):
         self.connection = connection
         self.device_id = connection.device_id
         self.generation = connection.generation
+        self.continuous = bool(continuous and connection.identity and
+                               "continuous-audio" in connection.identity.capabilities)
+        self.live_detection: Detection | None = None
         # Fleet (issue #111): a lease serializes playback against ITSELF only. Each device has
         # its own aplay, so two devices speaking at once is fine; two streams into ONE device
         # is the interleaving the class lock was always about. SatelliteClient.playback_lock
@@ -85,6 +101,41 @@ class LeasedSatellite(SatelliteClient):
     async def close(self) -> None:
         self._cancel_pending()
         await self.connection.close()
+
+    async def run(self) -> None:
+        if not self.continuous:
+            await super().run()
+            return
+        self.live_detection = None
+        self.parked.clear()
+        await self.send(Event(type="run-satellite", data={"continuous": True}))
+
+    async def begin_live(self, detection: Detection) -> LiveWake:
+        """Consume one winning local detection. Require a fresh device acknowledgement."""
+        if not self.continuous or self.eof or detection is None or detection is not self.live_detection:
+            raise ConnectionError("no current local wake")
+        self.live_detection = None
+        async with asyncio.timeout(2):
+            pipeline = await self.next_event(2)
+            started = await self.next_event(2)
+            if not pipeline or pipeline.type != "run-pipeline" or not started or started.type != "streaming-started":
+                raise ConnectionError("missing wake sequence")
+            token = (started.data or {}).get("live_wake")
+            if type(token) is not int or not 0 < token <= 0xFFFFFFFF:
+                raise ConnectionError("missing local wake id")
+            wake = LiveWake(token, self.generation)
+            ping = wake.renewal(1)
+            await self.send(ping.event())
+            buffered = []
+            while not self.eof and len(buffered) < PARKED_MAX_EVENTS:
+                event = await self.next_event(2)
+                if event and Pong.is_type(event.type) and Pong.from_event(event).text == ping.text:
+                    self.parked.extendleft(reversed(buffered))
+                    return wake
+                if not event or not AudioChunk.is_type(event.type):
+                    break
+                buffered.append(event)
+            raise ConnectionError("device did not confirm the local wake")
 
     async def reconnect(self) -> None:
         """Re-arm the device on the link it already owns.

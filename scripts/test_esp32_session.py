@@ -25,6 +25,9 @@ class Identity(C.Structure):
     _fields_ = [('name', C.c_char_p), ('area', C.c_char_p),
                 ('firmware_version', C.c_char_p), ('wake_name', C.c_char_p)]
 
+LEASE_FIELDS = [('now_us', C.CFUNCTYPE(C.c_int64)), ('wake_id', C.c_uint),
+                ('renewal', C.c_uint), ('live_armed', C.c_int),
+                ('clear_until_us', C.c_int64), ('expires_us', C.c_int64)]
 
 
 class WYUpsampler(C.Structure):
@@ -421,7 +424,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         self.assertEqual(C.sizeof(WYSession), lib.wy_session_size(), 'the host struct must match the production layout')
         session = WYSession()
         self.assertEqual(lib.wy_session_init(C.byref(session), b'control-fixture', b'boot-1'), 0)
@@ -475,7 +478,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         self.assertEqual(C.sizeof(WYSession), lib.wy_session_size(), 'the host struct must match the production layout')
         session = WYSession()
         self.assertEqual(lib.wy_session_init(C.byref(session), b'control-fixture', b'boot-1'), 0)
@@ -559,7 +562,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         self.assertEqual(C.sizeof(WYSession), lib.wy_session_size(), 'host struct must match the production layout')
         session = WYSession()
         self.assertEqual(lib.wy_session_init(C.byref(session), b'control-fixture', b'boot-1'), 0)
@@ -630,7 +633,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         session = WYSession()
         lib.wy_session_init(C.byref(session), b'cf', b'b1')
         ring = (C.c_int32 * 4096)()
@@ -1271,7 +1274,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         self.assertEqual(C.sizeof(WYSession), lib.wy_session_size(), 'the host struct must match the production layout')
         session = WYSession()
         self.assertEqual(lib.wy_session_init(C.byref(session), b'control-fixture', b'boot-1'), 0)
@@ -1424,7 +1427,7 @@ class SessionTests(unittest.TestCase):
                         ('config_handler', C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t)),
                         ('config_user', C.c_void_p),
                         ('phase_notify', C.CFUNCTYPE(None, C.c_void_p, C.c_int)),
-                        ('phase_user', C.c_void_p)]
+                        ('phase_user', C.c_void_p), *LEASE_FIELDS]
         self.assertEqual(C.sizeof(WYSession), lib.wy_session_size(),
                          'the ctypes WYSession mirror no longer matches the C struct size. '
                          'Update the mirrors and WYResampler to the current wyoming_session.h.')

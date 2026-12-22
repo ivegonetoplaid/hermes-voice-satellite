@@ -384,28 +384,83 @@ static int locked_send(wy_session *session, wy_write_fn write_fn, void *ctx,
     return WY_OK;
 }
 
-/* Stop the mic stream (idempotent) and tell the Satellite Gateway: this is the reference satellite's
- * "stop streaming and go back to wake-word listening", shared by transcript, pause and a
- * second run-satellite. */
-static int stop_streaming(wy_session *session, wy_write_fn write_fn, void *ctx) {
-    /* The frame AND the flag move together, under one lock hold: a mic chunk that passed its
-     * streaming check before the stop must not be able to land AFTER streaming-stopped. The
-     * flag is cleared inside the lock, not after locked_send releases it -- on a preemptive
-     * scheduler the capture task (higher priority) wakes at the unlock and would otherwise
-     * still see streaming set and send its chunk into the gap. The under-lock re-check covers
-     * a wake that started the stream between the pre-check and the lock. If the send fails the
-     * flag stays set: the stream is not actually over. */
+/* Stream transitions and frames share the writer lock. No mic bytes follow the stop marker. */
+static int stop_locked(wy_session *session, wy_write_fn write_fn, void *ctx) {
     if (!session->streaming) return WY_OK;
-    session->stream_frames = 0;   /* the next wake starts a fresh, bounded stream */
-    ESP_LOGI("gwstop", "stop-streaming: acquiring writer lock");
+    session->stream_frames = 0;
+    session->expires_us = 0;
+    session->streaming = 0;
+    return wy_send(write_fn, ctx, "streaming-stopped", NULL, NULL, 0);
+}
+
+static int stop_streaming(wy_session *session, wy_write_fn write_fn, void *ctx,
+                          int next_state, const cJSON *data) {
     int result = writer_lock(session);
     if (result != WY_OK) return result;
-    if (session->streaming) {
-        result = wy_send(write_fn, ctx, "streaming-stopped", NULL, NULL, 0);
-        if (!result) session->streaming = 0;
+    result = stop_locked(session, write_fn, ctx);
+    if (!result && next_state == WY_SESSION_RUN_REQUESTED) {
+        session->live_armed = session->now_us && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "continuous"));
+        session->paused = 0;
+        session->state = WY_SESSION_RUN_REQUESTED;
+    } else if (!result && next_state == WY_SESSION_REGISTERED) {
+        session->paused = 1;
+        session->state = WY_SESSION_REGISTERED;
     }
     writer_unlock(session);
-    ESP_LOGI("gwstop", "stop-streaming: result=%d streaming=%d", result, session->streaming);
+    return result;
+}
+
+void wy_session_enable_live(wy_session *session, int64_t (*now_us)(void)) {
+    session->now_us = now_us;
+}
+
+/* GPO_READ_VALUES: status, X0D11, X0D30 (mute), X0D31, X0D33, X0D39. */
+static int mute_clear(const uint8_t *reply, size_t len) {
+    if (!reply || len != 6 || reply[0] != 0) return 0;
+    for (size_t i = 1; i < len; i++)
+        if (reply[i] > 1) return 0;
+    return reply[2] == 0;
+}
+
+static int expired(const wy_session *s, int64_t now) {
+    return now >= s->expires_us || now >= s->clear_until_us;
+}
+
+int wy_session_check_mute(wy_session *s, int64_t sampled_us, const uint8_t *reply,
+                          size_t len, wy_write_fn write_fn, void *ctx) {
+    if (!s || !s->now_us || !write_fn) return WY_INVALID;
+    int result = writer_lock(s);
+    if (result) return result;
+    int64_t now = s->now_us();
+    int stale = expired(s, now);
+    s->clear_until_us = 0;
+    if (sampled_us <= now && mute_clear(reply, len))
+        s->clear_until_us = sampled_us + WY_MUTE_FRESH_US;
+    if (s->live_armed && s->streaming && (stale || expired(s, now)))
+        result = stop_locked(s, write_fn, ctx);
+    writer_unlock(s);
+    return result;
+}
+
+static int answer_ping(wy_session *s, const cJSON *data, wy_write_fn write_fn, void *ctx) {
+    int result = writer_lock(s);
+    if (result) return result;
+    char response[64] = {0};
+    if (s->live_armed && s->streaming) {
+        int64_t now = s->now_us();
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(data, "text");
+        char expected[40];
+        snprintf(expected, sizeof(expected), "live:%u:%u", s->wake_id, s->renewal + 1);
+        if (expired(s, now)) {
+            result = stop_locked(s, write_fn, ctx);
+        } else if (cJSON_IsString(text) && !strcmp(text->valuestring, expected)) {
+            s->renewal++;
+            s->expires_us = now + WY_LIVE_LEASE_US;
+            snprintf(response, sizeof(response), "{\"text\":\"%s\"}", expected);
+        }
+    }
+    if (!result) result = wy_send(write_fn, ctx, "pong", response[0] ? response : NULL, NULL, 0);
+    writer_unlock(s);
     return result;
 }
 
@@ -443,7 +498,11 @@ int wy_session_init(wy_session *session, const char *device_id, const char *boot
     memcpy(area, session->area, sizeof(area));
     memcpy(firmware_version, session->firmware_version, sizeof(firmware_version));
     memcpy(wake_name, session->wake_name, sizeof(wake_name));
+    int64_t (*now_us)(void) = session->now_us;
+    unsigned wake_id = session->wake_id;
     memset(session, 0, sizeof(*session));
+    session->now_us = now_us;
+    session->wake_id = wake_id;
     session->lock_writer = lock_writer;
     session->unlock_writer = unlock_writer;
     session->writer_lock_user = writer_lock_user;
@@ -508,8 +567,8 @@ void wy_session_set_phase_notify(wy_session *session,
     session->phase_user = user;
 }
 
-int __attribute__((used)) wy_session_wake(wy_session *session, const char *wake_word,
-                    int wake_level, float wake_score, wy_write_fn write_fn, void *ctx) {
+static int wake(wy_session *session, const char *wake_word, int wake_level,
+                float wake_score, wy_write_fn write_fn, void *ctx, int local) {
     if (!session || !wake_word || !write_fn) return WY_INVALID;
     /* Armed only: the microphone starts on run-satellite (the armed hook), so a wake in any
      * other state -- not registered yet, registered but not armed, or the stream already
@@ -543,16 +602,32 @@ int __attribute__((used)) wy_session_wake(wy_session *session, const char *wake_
      * and if the link dies mid-sequence nothing is half-sent as "streaming". */
     int lock_result = writer_lock(session);
     if (lock_result != WY_OK) return lock_result;
+    if (session->state != WY_SESSION_RUN_REQUESTED || session->paused || session->streaming) {
+        writer_unlock(session);
+        return WY_INVALID;
+    }
+    char started[40] = {0};
+    if (session->live_armed) {
+        int64_t now = session->now_us();
+        if (!local || now >= session->clear_until_us) {
+            writer_unlock(session);
+            return WY_INVALID;
+        }
+        session->expires_us = now + WY_LIVE_LEASE_US;
+        session->renewal = 0;
+        snprintf(started, sizeof(started), "{\"live_wake\":%u}", ++session->wake_id);
+    }
     int result = wy_send(write_fn, ctx, "detection", name, NULL, 0);
     if (!result)
         result = wy_send(write_fn, ctx, "run-pipeline",
                          "{\"start_stage\":\"asr\",\"end_stage\":\"tts\",\"restart_on_end\":false}",
                          NULL, 0);
     if (!result)
-        result = wy_send(write_fn, ctx, "streaming-started", NULL, NULL, 0);
-    if (!result) {
+        result = wy_send(write_fn, ctx, "streaming-started", started[0] ? started : NULL, NULL, 0);
+    if (!result && session->state == WY_SESSION_RUN_REQUESTED) {
         session->streaming = 1;
         session->stream_frames = 0;
+        if (session->state == WY_SESSION_FAILED) atomic_store(&session->streaming, 0);
     }
     writer_unlock(session);
     if (result != WY_OK) { session->state = WY_SESSION_FAILED; return result; }
@@ -562,9 +637,14 @@ int __attribute__((used)) wy_session_wake(wy_session *session, const char *wake_
      * layer is free to ignore it when it is already showing this phase. */
     announce_phase(session, WY_PHASE_VOICE);
     return WY_OK;
-    }
+}
 
-    /* Tell the Satellite Gateway its speaker has finished.
+int __attribute__((used)) wy_session_wake(wy_session *session, const char *wake_word,
+                    int wake_level, float wake_score, wy_write_fn write_fn, void *ctx) {
+    return wake(session, wake_word, wake_level, wake_score, write_fn, ctx, 1);
+}
+
+/* Tell the Satellite Gateway its speaker has finished.
  *
  * `played` is the device saying "that answer is done sounding". The Satellite Gateway waits for
  * it after every reply, and firmware that never sends it parks the conversation in
@@ -586,32 +666,25 @@ int wy_session_send_audio(wy_session *session, const void *pcm, size_t length,
      * of the last one. */
     if (!session || !pcm || !write_fn) return WY_INVALID;
     if (!session->streaming) return WY_INVALID;
-    /* An open microphone stream is a promise to someone in the room, and it must not be
-     * open-ended. The Satellite Gateway ends it with `transcript`; if that never arrives -- a wake the
-     * Satellite Gateway loses track of, a crash mid-turn -- the device would keep streaming a room
-     * nobody is listening to. The reference satellite closes its stream at the end of the
-     * utterance; this is the same guarantee, enforced from the device side. */
-    if (++session->stream_frames >= WY_STREAM_MAX_FRAMES) {
-        ESP_LOGW("gwstop", "streaming: closing after %u frames with no transcript "
-                 "(the host stopped driving this utterance)",
-                 (unsigned)session->stream_frames);
-        (void)stop_streaming(session, write_fn, ctx);
-        /* A stream that ends without a transcript still ends. Without this the ring is left
-         * showing a query that is not happening -- a false wake with no speech would leave the
-         * direction marker lit for the rest of the boot. */
-        announce_phase(session, WY_PHASE_IDLE);
-        return WY_INVALID;
-        }
     if (length == 0 || length > WY_AUDIO_CHUNK_SAMPLES * 2 || length % 2) return WY_INVALID;
     int lock_result = writer_lock(session);
     if (lock_result != WY_OK) return lock_result;
     if (!session->streaming) { writer_unlock(session); return WY_INVALID; }
+    int limit = session->live_armed ? expired(session, session->now_us())
+                                    : ++session->stream_frames >= WY_STREAM_MAX_FRAMES;
+    if (limit) {
+        int stopped = stop_locked(session, write_fn, ctx);
+        writer_unlock(session);
+        announce_phase(session, WY_PHASE_IDLE);
+        return stopped ? stopped : WY_INVALID;
+    }
     /* The chunk's format comes from the audio component, the one place that owns it: the
      * builder validates the format and the bytes that leave on the wire are exactly what the
      * host tests check against the canonical reader. */
     char data[64];
     if (wy_audio_chunk_data(data, sizeof(data), 16000, 2, 1) < 0) { writer_unlock(session); return WY_INVALID; }
     int result = wy_send(write_fn, ctx, "audio-chunk", data, pcm, length);
+    if (result && session->live_armed) atomic_store(&session->streaming, 0);
     writer_unlock(session);
     return result;
 }
@@ -752,14 +825,15 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
         result = locked_send(session, write_fn, ctx, "info", info, NULL, 0);
         if (result) goto done;
         if (session->state == WY_SESSION_DESCRIBE) {
-            char registration[512];
+            char registration[640];
             int length = snprintf(registration, sizeof(registration),
                 "{\"device_id\":\"%s\",\"boot_id\":\"%s\",\"protocol_version\":1,"
                 "\"name\":\"%s\",\"area\":\"%s\","
                 "\"firmware_version\":\"%s\","
-                "\"capabilities\":[\"microphone\",\"speaker\"]}",
+                "\"capabilities\":[\"microphone\",\"speaker\"%s]}",
                 session->device_id, session->boot_id,
-                session_name(session), session_area(session), session_firmware(session));
+                session_name(session), session_area(session), session_firmware(session),
+                session->now_us ? ",\"continuous-audio\"" : "");
             if (length <= 0 || (size_t)length >= sizeof(registration)) { result = WY_LIMIT; goto done; }
             result = locked_send(session, write_fn, ctx, "hermes.register", registration, NULL, 0);
             if (!result) session->state = WY_SESSION_ACK;
@@ -784,10 +858,8 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
             /* The reference stops a running stream on run-satellite too (it is "back to
              * wake-word listening"), and clears a pause. */
             int was_streaming = session->streaming;
-            if (session->streaming) result = stop_streaming(session, write_fn, ctx);
+            result = stop_streaming(session, write_fn, ctx, WY_SESSION_RUN_REQUESTED, data);
             if (!result) {
-                session->paused = 0;
-                session->state = WY_SESSION_RUN_REQUESTED;
                 /* The Satellite Gateway closes a silent window this way: "back to wake-word listening". A
                  * wake that heard nothing must not leave the ring claiming a query. */
                 if (was_streaming) announce_phase(session, WY_PHASE_IDLE);
@@ -798,10 +870,8 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
             result = WY_INVALID;
         else {
             int was_streaming = session->streaming;
-            if (session->streaming) result = stop_streaming(session, write_fn, ctx);
+            result = stop_streaming(session, write_fn, ctx, WY_SESSION_REGISTERED, data);
             if (!result) {
-                session->paused = 1;
-                session->state = WY_SESSION_REGISTERED;
                 if (was_streaming) announce_phase(session, WY_PHASE_IDLE);
             }
         }
@@ -813,7 +883,7 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
         if (session->state != WY_SESSION_REGISTERED && session->state != WY_SESSION_RUN_REQUESTED)
             result = WY_INVALID;
         else
-            result = stop_streaming(session, write_fn, ctx);
+            result = stop_streaming(session, write_fn, ctx, -1, data);
         /* The utterance has been captured and handed over. From here the Satellite Gateway is working out
          * the answer, which is exactly the "thinking" the device should be showing: the gap
          * between the person stopping talking and the first word coming back. */
@@ -885,7 +955,7 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
          * device's wake word name. A wake-now that lands while the stream is already running or
          * the device is paused is dropped (wy_session_wake checks both), and one that arrives
          * before the host is ready fails the same way an out-of-order wake would. */
-        result = wy_session_wake(session, session_wake_name(session), -1, -1.0f, write_fn, ctx);
+        result = wake(session, session_wake_name(session), -1, -1.0f, write_fn, ctx, 0);
         if (result == WY_INVALID) result = WY_OK;   /* a dropped wake-now is not a fault */
         /* A follow-up window is open: the Satellite Gateway is listening for more speech with no wake word.
          * This is the moment the reference satellite shows its dim teal, and it is the only
@@ -936,7 +1006,7 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
         }
     } else if (!strcmp(frame.type, "ping")) {
         /* The protocol expects an answer to a ping; a silent peer looks like a dead device. */
-        result = locked_send(session, write_fn, ctx, "pong", NULL, NULL, 0);
+        result = answer_ping(session, data, write_fn, ctx);
     } else {
         /* A real Satellite Gateway sends events this device does not implement, starting with desired
          * state immediately after registration. Ignoring a well-formed control event keeps

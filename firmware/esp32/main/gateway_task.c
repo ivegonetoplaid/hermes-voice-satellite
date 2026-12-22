@@ -1,4 +1,5 @@
 #include "gateway_task.h"
+#include "esp_timer.h"
 #include "led_status.h"
 #include "gateway_supervisor.h"
 #include "gateway_tls.h"
@@ -641,6 +642,9 @@ int gateway_task_start(const char *host, unsigned port, int transport,
      * here, once, right after the session exists; it survives the supervisor's per-link
      * re-init exactly like the writer-lock callbacks and the playback ring. */
     gateway_task_set_identity((wy_session *)gateway_supervisor_session(&supervisor));
+#ifdef CONTINUOUS_AUDIO
+    wy_session_enable_live(gateway_supervisor_session(&supervisor), esp_timer_get_time);
+#endif
 
     /* The presentation seam, installed once like the identity and the writer lock: the session
      * announces which phase a turn is in and the ring shows it. Survives the supervisor's per-link

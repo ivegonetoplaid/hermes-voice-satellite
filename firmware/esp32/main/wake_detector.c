@@ -75,11 +75,8 @@ static struct {
     int queue_stall_logged; /* report each stall episode once, not once per frame */
 
     int prev_streaming;     /* to detect the 1->0 stream-end edge that starts the cooldown */
-    /* live-test: one-shot forced detection (D2's force-fire hook). Set from the console task,
-     * read/cleared in the capture task -- a single aligned int flag, so `volatile` keeps the
-     * compiler from caching it across the task boundary (the same discipline as
-     * capture.stopping). */
-    volatile int force_fire;
+    /* The classic test hook passes one detection from the console to the capture task. */
+    atomic_int force_fire;
 } wd;
 
 /* ---- config ------------------------------------------------------------------- */
@@ -148,17 +145,14 @@ static int scorer_setup(void) {
  * model -- or if the interpreter refused to start -- this is deterministic and
  * sub-threshold (0.0), so the detector is armed-but-mute on real audio and
  * never runs a garbage scorer (D3's safety property).
- * force_fire keeps working in BOTH modes (the provisioning console's
- * live-test gate depends on it): exactly one frame returns 1.0, crossing any
- * threshold in [0, 1]. */
+ * Only classic builds allow the provisioning console to inject a crossing. */
 static float score_frame(void *user, const int16_t *mono, size_t n) {
     (void)user;
     float score = 0.0f;
     if (wd.scorer) score = wy_mww_scorer_feed(wd.scorer, mono, n);
-    if (wd.force_fire) {
-        wd.force_fire = 0;
-        return 1.0f;   /* a forced detection */
-    }
+#ifndef CONTINUOUS_AUDIO
+    if (atomic_exchange(&wd.force_fire, 0)) return 1.0f;
+#endif
     return score;
 }
 

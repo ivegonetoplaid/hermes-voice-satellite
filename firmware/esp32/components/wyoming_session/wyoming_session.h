@@ -1,5 +1,6 @@
 #ifndef WYOMING_SESSION_H
 #define WYOMING_SESSION_H
+#include <stdatomic.h>
 #include "wyoming_wire.h"
 #include "wyoming_audio.h"
 /* State: the host's request to run (RUN_REQUESTED) is the armed state -- the device is
@@ -31,10 +32,10 @@ typedef struct {
 } wy_session_identity;
 
 typedef struct {
-    int state;
-    int streaming;        /* 1 while the mic stream is being forwarded to the Satellite Gateway */
+    atomic_int state;
+    atomic_int streaming; /* Link teardown can revoke capture without waiting for a blocked writer. */
     uint32_t stream_frames;   /* chunks forwarded on this stream; bounds it (WY_STREAM_MAX_FRAMES) */
-    int paused;           /* 1 after pause-satellite; run-satellite clears it */
+    atomic_int paused;    /* 1 after pause-satellite; run-satellite clears it */
     char device_id[65];
     char boot_id[129];
     char name[65];             /* the identity (wy_session_set_identity); empty = default */
@@ -55,8 +56,8 @@ typedef struct {
      * the playback task reads at realtime. The ring is caller-provided (PSRAM on the device);
      * the conversion buffers are internal. Active from audio-start to audio-stop; `ended` marks
      * the stream complete so the glue can drain, then arm the amp off. */
-    int playback_active;  /* 1 between audio-start and audio-stop */
-    int playback_ended;   /* 1 after audio-stop (the ring still drains) */
+    atomic_int playback_active;  /* 1 between audio-start and audio-stop */
+    atomic_int playback_ended;   /* 1 after audio-stop (the ring still drains) */
     int playback_volume;  /* percent, the no-silence floor applied in wy_apply_volume */
     int playback_rate;    /* the stream's rate, from audio-start (the Satellite Gateway's 22050) */
     /* The Satellite Gateway's TTS is 22050 Hz and the link is WY_AUDIO_I2S_RATE_HZ, so playback is
@@ -84,7 +85,22 @@ typedef struct {
      * announces nothing. */
     void (*phase_notify)(void *user, int phase);
     void *phase_user;
-    } wy_session;
+    /* Installed before registration. Only the writer lock protects the lease and mute sample. */
+    int64_t (*now_us)(void);
+    unsigned wake_id;
+    unsigned renewal;
+    int live_armed;
+    int64_t clear_until_us;
+    int64_t expires_us;
+} wy_session;
+
+#define WY_LIVE_LEASE_US 5000000LL
+#define WY_MUTE_FRESH_US 2000000LL
+
+/* A separate task submits a complete GPO read or NULL on failure, even if capture stalls. */
+int wy_session_check_mute(wy_session *session, int64_t sampled_us, const uint8_t *reply,
+                          size_t len, wy_write_fn write_fn, void *ctx);
+void wy_session_enable_live(wy_session *session, int64_t (*now_us)(void));
 
     /* The phases a turn moves through, in order. These are meanings, not colours: the device maps
     * them onto its ring and the reference satellite maps them onto its own LEDs, and the two

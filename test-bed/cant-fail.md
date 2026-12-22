@@ -1,4 +1,4 @@
-# Classic audio contracts
+# Audio contracts
 
 ## wake
 
@@ -40,3 +40,13 @@ Where: satellite_gateway/satellite.py, SatelliteClient.out_format()
 
 Check: `test_gateway.py` verifies the control frames and the default and device-specific formats.
 `test_classic.py` sends a captured sample back through the gateway and drains the C playback buffer before acknowledging playback.
+
+## live
+
+Harm: A remote trigger opens continuous capture, or the device keeps sending after mute or loss of control.
+
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, wy_session_check_mute()
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, answer_ping()
+
+Check: `test_continuous.py` exercises the local wake, stale and invalid mute samples, numbered renewals,
+expiry without any capture callbacks, and the loopback registry handshake.

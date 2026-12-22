@@ -1,4 +1,6 @@
 #include "audio_capture.h"
+#include "audio_playback.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 #include "audio_bringup.h"
@@ -70,8 +72,30 @@ static struct {
     i2s_chan_handle_t rx;
     SemaphoreHandle_t writer_lock;   /* the one lock every link write goes through */
     TaskHandle_t task;
-    volatile int stopping;
+    atomic_int stopping;
+    SemaphoreHandle_t monitor_done;
 } capture;
+
+#ifdef CONTINUOUS_AUDIO
+/* The I2C read runs outside both audio tasks and outside the session writer lock. */
+static void monitor_mute(void *unused) {
+    (void)unused;
+    const uint8_t read_gpo[] = {XVF_I2C_RESID_GPO, 0x80, 6};
+    while (!capture.stopping) {
+        uint8_t reply[6];
+        memset(reply, 0xff, sizeof(reply));
+        int64_t sampled = esp_timer_get_time();
+        int rc = audio_xvf_read(read_gpo, sizeof(read_gpo), reply, sizeof(reply));
+        if (capture.stopping) break;
+        int result = wy_session_check_mute(capture.session, sampled, rc ? NULL : reply,
+                                           sizeof(reply), capture.write, capture.user);
+        if (result != WY_OK) ESP_LOGW("capture", "mute monitor: session error %d", result);
+        for (int i = 0; i < 10 && !capture.stopping; ++i) vTaskDelay(cap_delay_ms(100));
+    }
+    xSemaphoreGive(capture.monitor_done);
+    vTaskDelete(NULL);
+}
+#endif
 
 /* Preserve the original wait bound while diagnosing contention. A timeout is a
  * candidate cause of link loss, not an established diagnosis; log it before tuning. */
@@ -218,14 +242,12 @@ static void capture_task_fn(void *argument) {
 int audio_capture_start(void *session, void *user,
                         int (*write)(void *, const void *, size_t)) {
     if (!session || !write) return -1;
-    /* The link pointers are refreshed on every call: a reconnection hands back the SAME task
-     * with a new transport, and the task reads these pointers at send time. (During the
-     * reconnect window the session is FAILED, so a stray send is dropped at the session
-     * before it touches any transport.) */
+    /* Join the old monitor after an I2S error before replacing the link pointers. */
+    if (capture.task) return 0;
+    if (capture.monitor_done) audio_capture_stop();
     capture.session = session;
     capture.user = user;
     capture.write = write;
-    if (capture.task) return 0;   /* already running: the refresh above is all that is needed */
 
     /* Release a stale channel left by a task that self-exited on an I2S error: it still owns
      * CAPTURE_I2S_PORT, so creating a second channel would fail, and the old handle would
@@ -303,11 +325,24 @@ int audio_capture_start(void *session, void *user,
         wake_detector_stop();
         return -1;
     }
+#ifdef CONTINUOUS_AUDIO
+    capture.monitor_done = xSemaphoreCreateBinary();
+    if (!capture.monitor_done || xTaskCreate(monitor_mute, "xvf_mute", 4096, NULL, 3, NULL) != pdPASS) {
+        if (capture.monitor_done) vSemaphoreDelete(capture.monitor_done);
+        capture.monitor_done = NULL;
+        ESP_LOGE("capture", "mute monitor unavailable; continuous capture disabled");
+    }
+#endif
     return 0;
 }
 
 void audio_capture_stop(void) {
     capture.stopping = 1;
+    if (capture.monitor_done) {
+        xSemaphoreTake(capture.monitor_done, portMAX_DELAY);
+        vSemaphoreDelete(capture.monitor_done);
+        capture.monitor_done = NULL;
+    }
     /* Disable the channel first: the task's in-flight read returns with an error (the read has
      * a 10 ms timeout at most) and the loop exits. The channel is not DELETED yet, because the
      * task may still be inside the read, and deleting a channel mid-read is a use-after-free. */
