@@ -50,3 +50,15 @@ Where: firmware/esp32/components/wyoming_session/wyoming_session.c, answer_ping(
 
 Check: `test_continuous.py` exercises the local wake, stale and invalid mute samples, numbered renewals,
 expiry without any capture callbacks, and the loopback registry handshake.
+
+## call
+
+Harm: The gateway records a private conversation, drops audio, or keeps a session open on silence.
+
+Where: satellite_gateway/live.py, _provider()
+Where: satellite_gateway/live.py, _device()
+Where: satellite_gateway/live.py, _play()
+
+Check: `test_live.py` runs the wake router and a local WebSocket peer. It checks that the gateway
+requests no storage, sends the mic during playback, preserves rate conversion across deltas,
+drains the farewell, and stops on idle, mute, or link loss.

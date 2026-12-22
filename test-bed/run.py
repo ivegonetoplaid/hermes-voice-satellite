@@ -1,4 +1,4 @@
-"""Run the classic audio checks in a disposable source tree. Never waive a survivor."""
+"""Run audio checks in a disposable source tree. Never waive a survivor."""
 
 import argparse
 import json
@@ -17,6 +17,7 @@ SUITES = ('esp32_session', 'esp32_audio', 'esp32_wake_integration', 'esp32_wire'
 COMPONENTS = Path('firmware/esp32/components')
 SESSION = COMPONENTS / 'wyoming_session/wyoming_session.c'
 SUPERVISOR = COMPONENTS / 'gateway_supervisor/gateway_supervisor.c'
+LIVE = Path('satellite_gateway/live.py')
 FAULTS = (
     ('wake', SESSION, 'session->paused = 0;', 'session->paused = 0; session->streaming = 1;', 'classic_turn'),
     ('wake', SESSION, 'session->streaming = 1;', 'session->streaming = 0;', 'classic_turn'),
@@ -28,6 +29,10 @@ FAULTS = (
     ('live', SESSION, '!local || now', 'local < 0 || now', 'mute'),
     ('live', SESSION, 'now >= s->expires_us', 'now > s->expires_us', 'expiry'),
     ('live', SESSION, '!strcmp(text->valuestring, expected)', '1', 'expiry'),
+    ('call', LIVE, '"store": False', '"store": True', 'duplex'),
+    ('call', LIVE, 'converter.convert(', 'AudioChunkConverter(rate, width, channels).convert(', 'duplex'),
+    ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if chunk.audio:', 'idle'),
+    ('call', LIVE, 'if any(part):', 'if part:', 'idle'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 
@@ -41,7 +46,7 @@ def protected_methods():
         path = Path(file)
         if path == GATEWAY:
             methods.append(function.removesuffix('()').replace('.', 'ǁ'))
-        elif path not in (SESSION, SUPERVISOR) or function.removesuffix(')') not in path.read_text():
+        elif path not in (SESSION, SUPERVISOR, LIVE) or function.removesuffix(')') not in path.read_text():
             raise ValueError(f'unknown target: {line}')
     if not methods:
         raise ValueError('no gateway mutation targets')
@@ -57,7 +62,7 @@ def copy_sources(tree):
                 *(f'scripts/test_{name}.py' for name in (*SUITES, 'lease')),
                 'firmware/esp32/main', str(COMPONENTS), 'test-bed').split('\0')
     for name in paths:
-        if Path(name).suffix not in {'.py', '.c', '.h', '.toml'}:
+        if Path(name).suffix not in {'.py', '.c', '.h', '.toml'} and name != 'satellite_gateway/vendor/silero_vad_v6.onnx':
             continue
         if Path(name).is_symlink():
             raise ValueError(f'expected a regular source file: {name}')
@@ -86,7 +91,7 @@ def baseline(tree):
     return True
 
 
-def firmware_faults(tree):
+def injected_faults(tree):
     for spot, file, old, new, test in FAULTS:
         path = tree / file
         source = path.read_text()
@@ -96,6 +101,8 @@ def firmware_faults(tree):
         case = f'test-bed/test_classic.py::ClassicTests::test_{test}'
         if spot == 'live':
             case = f'test-bed/test_continuous.py::LeaseTests::test_{test}'
+        elif spot == 'call':
+            case = f'test-bed/test_live.py::Calls::test_{test}'
         result = run(tree, '-m', 'pytest', '-q', '--junitxml=fault.xml', case)
         path.write_text(source)
         failure = ElementTree.parse(tree / 'fault.xml').find('.//failure')
@@ -169,7 +176,7 @@ def main():
         copy_sources(tree)
         passed = baseline(tree)
         if passed:
-            for spot, mutant in [*firmware_faults(tree), *python_results(tree, head is not None)]:
+            for spot, mutant in [*injected_faults(tree), *python_results(tree, head is not None)]:
                 print(f'survivor [{spot or "report only"}] {mutant}')
                 if spot:
                     survivors.append(dict(spot=spot, mutant=mutant, explained=False))

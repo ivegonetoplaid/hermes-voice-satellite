@@ -83,6 +83,8 @@ from satellite_gateway.config import (CAPTURE_ACTIVATION_SECONDS, GATEWAY_BASE_U
                            WAKE_CLAIM_WINDOW_S)
 from satellite_gateway.endpointing import Endpointer, EndpointResult
 from satellite_gateway.gateway import VoiceGateway, VoiceGatewayError, read_api_key
+from satellite_gateway.lease import LeasedSatellite
+from satellite_gateway.live import LiveCall
 from satellite_gateway.satellite import SatelliteClient
 
 _LOGGER = logging.getLogger("satellite_gateway.loop")
@@ -809,6 +811,7 @@ class VoiceLoop:
         # socket now, so every supervisor resumes reading its device (issue #111). Follow-up
         # chains never pass through here, so the chain's device stays owner throughout.
         self._release_turn_owner()
+        self._live_winner = None
         leases = self._ensure_fleet()
 
         # A wake held from an earlier, unusable moment comes before anything on the
@@ -941,6 +944,8 @@ class VoiceLoop:
                          len(losers),
                          "; ".join(f"{c.device_id} {self.wake_router.evidence(c)}" for c in losers))
         self._use_satellite(leases[winner_device], leased=True)
+        if winner and getattr(self.sat, "continuous", False):
+            self._live_winner = winner.detection
         self.turn_owner = winner_device
         # A7 (issue #111): config/volume addressing follows the device actually being
         # talked to, not whichever registered most recently.
@@ -1452,6 +1457,8 @@ class VoiceLoop:
         from satellite_gateway.config import FOLLOW_UP_MAX_TURNS, FOLLOW_UP_SETTLE_SECONDS
 
         extra = 0
+        if getattr(self.sat, "continuous", False):
+            return extra
         while self.follow_up and extra < FOLLOW_UP_MAX_TURNS:
             if self.stop_requested:
                 # A spoken stop ends the conversation and nothing else: follow-up mode is left as it
@@ -1493,6 +1500,21 @@ class VoiceLoop:
             wake_word = await self.wait_for_wake()
             stats.idle_seconds = time.perf_counter() - started
             stats.wake_word = wake_word
+            if isinstance(self.sat, LeasedSatellite) and self.sat.continuous:
+                detection = self._live_winner
+                if detection is None or detection is not self.sat.live_detection:
+                    self._release_turn_owner()
+                    return stats
+                self.turn_started_at = time.monotonic()
+                try:
+                    await LiveCall(self.sat).run(detection)
+                except Exception as exc:
+                    # Transport exceptions can include headers or provider payloads.
+                    _LOGGER.warning("Live audio stopped (%s)", type(exc).__name__)
+                finally:
+                    self.turn_started_at = None
+                    self._release_turn_owner()
+                return stats
             listen_started = time.perf_counter()
             endpoint, note = await self.capture_after_wake(wake_word)
             stats.listen_seconds = time.perf_counter() - listen_started
@@ -1962,9 +1984,9 @@ class VoiceLoop:
             if existing is not self.sat:
                 asyncio.ensure_future(existing.close())
             self.leases.pop(connection.device_id, None)
-        from satellite_gateway.lease import LeasedSatellite
+        from satellite_gateway.config import CONTINUOUS_AUDIO
 
-        lease = LeasedSatellite(connection, log_events=self._log_events)
+        lease = LeasedSatellite(connection, log_events=self._log_events, continuous=CONTINUOUS_AUDIO)
         leases[connection.device_id] = lease
         task = self._supervisor_tasks.get(connection.device_id)
         if task is None or task.done():
@@ -2044,7 +2066,16 @@ class VoiceLoop:
                     continue
                 if Detection.is_type(event.type):
                     detection = Detection.from_event(event)
-                    self.wake_router.submit(device_id, detection.name, detection)
+                    accepted = self.wake_router.submit(device_id, detection.name, detection)
+                    if lease.continuous:
+                        lease.parked.clear()
+                        lease.live_detection = detection if accepted else None
+                    continue
+                if lease.continuous and event.type == "streaming-stopped":
+                    lease.live_detection = None
+                    lease.parked.clear()
+                    continue
+                if lease.continuous and lease.live_detection is None and AudioChunk.is_type(event.type):
                     continue
                 if event.type == "audio-start":
                     lease.streaming = True

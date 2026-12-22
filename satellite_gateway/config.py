@@ -123,6 +123,7 @@ SATELLITE_PORT = int(_cfg("VOICE_SATELLITE_PORT", "10700"))
 # What is still missing before this can replace the dial-in shape: listener-side authentication that
 # is not the trusted-network override, and device-side cutover. See issue #61.
 REGISTRY_ENABLED = _cfg("VOICE_REGISTRY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+CONTINUOUS_AUDIO = _cfg("VOICE_CONTINUOUS_AUDIO", "").strip() == "1"
 REGISTRY_HOST = _cfg("VOICE_REGISTRY_HOST", "127.0.0.1")
 REGISTRY_PORT = int(_cfg("VOICE_REGISTRY_PORT", "10701"))
 # reject = refuse a second connection from a device that is already connected; replace = close the old one

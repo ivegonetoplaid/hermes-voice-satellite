@@ -22,7 +22,7 @@ import asyncio
 import logging
 from collections import deque
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from wyoming.audio import AudioChunk
 from wyoming.event import Event
@@ -31,6 +31,9 @@ from wyoming.wake import Detection
 
 from satellite_gateway.registry import SatelliteConnection
 from satellite_gateway.satellite import SatelliteClient
+
+if TYPE_CHECKING:
+    from satellite_gateway.live import LiveCall
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +71,7 @@ class LeasedSatellite(SatelliteClient):
         self.continuous = bool(continuous and connection.identity and
                                "continuous-audio" in connection.identity.capabilities)
         self.live_detection: Detection | None = None
+        self.live_call: LiveCall | None = None
         # Fleet (issue #111): a lease serializes playback against ITSELF only. Each device has
         # its own aplay, so two devices speaking at once is fine; two streams into ONE device
         # is the interleaving the class lock was always about. SatelliteClient.playback_lock
