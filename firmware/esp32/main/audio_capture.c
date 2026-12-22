@@ -71,7 +71,7 @@ static struct {
     int (*write)(void *, const void *, size_t);
     i2s_chan_handle_t rx;
     SemaphoreHandle_t writer_lock;   /* the one lock every link write goes through */
-    TaskHandle_t task;
+    atomic_int running;
     atomic_int stopping;
     SemaphoreHandle_t monitor_done;
 } capture;
@@ -232,10 +232,8 @@ static void capture_task_fn(void *argument) {
             vTaskDelay(cap_delay_ms(5));
         }
     }
-    /* Announce the exit BEFORE deleting: the join in audio_capture_stop waits for this write
-     * to see capture.task clear, and a stale handle is what makes a later force-delete a
-     * delete of a freed (possibly reused) TCB. */
-    capture.task = NULL;
+    /* After publishing exit the task must not touch the link or I2S channel again. */
+    capture.running = 0;
     vTaskDelete(NULL);
 }
 
@@ -243,7 +241,7 @@ int audio_capture_start(void *session, void *user,
                         int (*write)(void *, const void *, size_t)) {
     if (!session || !write) return -1;
     /* Join the old monitor after an I2S error before replacing the link pointers. */
-    if (capture.task) return 0;
+    if (capture.running) return 0;
     if (capture.monitor_done) audio_capture_stop();
     capture.session = session;
     capture.user = user;
@@ -301,11 +299,10 @@ int audio_capture_start(void *session, void *user,
     }
 
     capture.stopping = 0;
-    /* Start the local wake detector on this exact triple, at the moment its feeder (the capture
-     * task) starts: the detector is only ever driven by that task, so its lifetime and link
-     * pointers are kept identical to the capture's. This is past the `if (capture.task) return`
-     * early-out above, so it runs on a REAL task start, not on a pointer refresh. It reads the
-     * config wake settings and loads the model from flash once. */
+#ifdef CONTINUOUS_AUDIO
+    /* A restarted pump must not inherit a previous monitor's clear reading. */
+    wy_session_check_mute(session, esp_timer_get_time(), NULL, 0, write, user);
+#endif
     wake_detector_start(session, user, write);
     /* Fresh filter state for a fresh hardware stream. capture_decim is file-static and holds the
      * previous stream's FIR history and 3:1 phase; without this a restarted channel opens with
@@ -316,9 +313,10 @@ int audio_capture_start(void *session, void *user,
     audio_capture_reset_decimator();
     /* Pinned to core 1. WiFi, lwIP and TLS all run on core 0, and the capture task must not
      * compete with them for the same core: a late I2S read is an unrecoverable lost sample. */
+    capture.running = 1;
     if (xTaskCreatePinnedToCore(capture_task_fn, "aud_cap", CAPTURE_TASK_STACK, NULL,
-                    CAPTURE_TASK_PRIORITY, &capture.task, 1) != pdPASS || !capture.task) {
-        capture.task = NULL;
+                    CAPTURE_TASK_PRIORITY, NULL, 1) != pdPASS) {
+        capture.running = 0;
         i2s_channel_disable(capture.rx);
         i2s_del_channel(capture.rx);
         capture.rx = NULL;
@@ -327,7 +325,8 @@ int audio_capture_start(void *session, void *user,
     }
 #ifdef CONTINUOUS_AUDIO
     capture.monitor_done = xSemaphoreCreateBinary();
-    if (!capture.monitor_done || xTaskCreate(monitor_mute, "xvf_mute", 4096, NULL, 3, NULL) != pdPASS) {
+    if (!capture.monitor_done || xTaskCreatePinnedToCore(monitor_mute, "xvf_mute", 4096,
+                                                       NULL, 3, NULL, 0) != pdPASS) {
         if (capture.monitor_done) vSemaphoreDelete(capture.monitor_done);
         capture.monitor_done = NULL;
         ESP_LOGE("capture", "mute monitor unavailable; continuous capture disabled");
@@ -348,17 +347,8 @@ void audio_capture_stop(void) {
      * task may still be inside the read, and deleting a channel mid-read is a use-after-free. */
     if (capture.rx)
         i2s_channel_disable(capture.rx);
-    /* The join waits for the task to clear its own handle (it does so before self-deleting),
-     * so a successful join never touches a freed TCB. The bounded wait keeps the link-down path
-     * from wedging; at this point the transport is already closed (the on_link_down hook runs
-     * after teardown), so any blocked write has already errored out -- the only things the task
-     * can still be doing are the 10 ms read and the 5 ms tick, both safe to delete. */
-    if (capture.task) {
-        for (int waited = 0; capture.task && waited < 50; ++waited)
-            vTaskDelay(pdMS_TO_TICKS(10));
-        if (capture.task) vTaskDelete(capture.task);   /* still a live task: the clear above is pending */
-        capture.task = NULL;
-    }
+    /* The transport is already closed. Never delete a task holding the writer mutex. */
+    while (capture.running) vTaskDelay(cap_delay_ms(10));
     if (capture.rx) {
         i2s_del_channel(capture.rx);
         capture.rx = NULL;
@@ -395,4 +385,4 @@ bool audio_capture_wait_writer_idle(void) {
     return false;
 }
 
-bool audio_capture_running(void) { return capture.task != NULL; }
+bool audio_capture_running(void) { return capture.running != 0; }

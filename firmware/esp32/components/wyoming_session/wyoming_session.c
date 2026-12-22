@@ -237,7 +237,7 @@ static void plb_in_report(void) {
  * STREAM audio -- it buffers until the network has delivered a cushion. Applying it to a local
  * chime silenced and chopped the very tone that confirms the wake, because the chime is queued at
  * the instant a stream may also be starting. */
-static volatile int s_local_pending;
+static atomic_int s_local_pending;
 
 int wy_session_local_pending(wy_session *session) { (void)session; return s_local_pending; }
 void wy_session_local_done(void) { s_local_pending = 0; }
@@ -957,10 +957,7 @@ int wy_session_step(wy_session *session, wy_read_fn read_fn, wy_write_fn write_f
          * before the host is ready fails the same way an out-of-order wake would. */
         result = wake(session, session_wake_name(session), -1, -1.0f, write_fn, ctx, 0);
         if (result == WY_INVALID) result = WY_OK;   /* a dropped wake-now is not a fault */
-        /* A follow-up window is open: the Satellite Gateway is listening for more speech with no wake word.
-         * This is the moment the reference satellite shows its dim teal, and it is the only
-         * signal the device has that the conversation is not over. */
-        announce_phase(session, WY_PHASE_FOLLOWUP);
+        if (!session->live_armed) announce_phase(session, WY_PHASE_FOLLOWUP);
     } else if (!strcmp(frame.type, "led-idle") || !strcmp(frame.type, "led-busy") ||
                !strcmp(frame.type, "led-followup")) {
         /* The Satellite Gateway's explicit presentation commands. The reference satellite receives these
