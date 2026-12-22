@@ -32,7 +32,8 @@ FAULTS = (
     ('call', LIVE, '"store": False', '"store": True', 'duplex'),
     ('call', LIVE, 'converter.convert(', 'AudioChunkConverter(rate, width, channels).convert(', 'duplex'),
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if chunk.audio:', 'idle'),
-    ('call', LIVE, 'if any(part):', 'if part:', 'idle'),
+    ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if False:', 'speech_extends_call'),
+    ('call', LIVE, 'self.audible_until = self.output_until', 'self.idle_at = self.output_until + IDLE_SECONDS', 'idle'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 

@@ -46,13 +46,15 @@ class LiveCall:
         self.speaking = False
         self.paused = False
         self.output_until = 0.0
-        self.last_activity = self.last_mic = self.clock()
+        self.audible_until = 0.0
+        self.last_mic = self.clock()
+        self.idle_at = self.last_mic + IDLE_SECONDS
         self.expected_pong: str | None = None
         self.end_requested = False
 
     def request_end(self, request: EndRequest) -> bool:
         """The trusted application calls this on the specific call it intends to end."""
-        if self.state is not State.ACTIVE or not isinstance(request, EndRequest):
+        if self.state is not State.ACTIVE or self.clock() >= self.idle_at or not isinstance(request, EndRequest):
             return False
         self.state = State.CLOSING
         self.end_requested = True
@@ -121,8 +123,10 @@ class LiveCall:
                         or not 0 < len(chunk.audio) <= 320 or len(chunk.audio) % 2):
                     raise ValueError("invalid microphone frame")
                 self.last_mic = self.clock()
+                if self.last_mic >= self.idle_at:
+                    continue
                 if vad.is_speech(chunk.audio, RATE):
-                    self.last_activity = self.last_mic
+                    self.idle_at = self.last_mic + IDLE_SECONDS
                 self.mic.put_nowait(chunk.audio)
         raise ConnectionError("microphone stream ended")
 
@@ -144,7 +148,7 @@ class LiveCall:
                         or self.clock() - self.last_mic >= 2):
                     raise ConnectionError("live start failed")
             self.state = State.ACTIVE
-            self.last_activity = self.clock()
+            self.idle_at = self.clock() + IDLE_SECONDS
             tasks = [asyncio.create_task(self._upload(ws)), asyncio.create_task(self._play(ws)),
                      asyncio.create_task(self._watch(wake))]
             try:
@@ -155,8 +159,10 @@ class LiveCall:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-            await self._drain()
-            if not ws.closed:
+            async with asyncio.TaskGroup() as group:
+                drain = group.create_task(self._drain())
+                if self.end_requested:
+                    await asyncio.wait({drain}, timeout=self.idle_at - self.clock())
                 async with asyncio.timeout(3):
                     await ws.send_json({"type": "session.close"})
                     while (await ws.receive_json()).get("type") != "session.closed":
@@ -165,7 +171,7 @@ class LiveCall:
     async def _upload(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
             pcm = await self.mic.get()
-            if self.state is State.ACTIVE:
+            if self.state is State.ACTIVE and self.clock() < self.idle_at:
                 async with asyncio.timeout(2):
                     await ws.send_json({"type": "session.input_audio.append",
                                         "audio": base64.b64encode(pcm).decode("ascii")})
@@ -194,7 +200,7 @@ class LiveCall:
                 chunk = converter.convert(AudioChunk(RATE, 2, 1, part))
                 self.output_until = max(self.clock(), self.output_until) + len(part) / (2 * RATE)
                 if any(part):
-                    self.last_activity = max(self.last_activity, self.output_until)
+                    self.audible_until = self.output_until
                 async with asyncio.timeout(2):
                     await self.lease.send(chunk.event())
 
@@ -203,11 +209,11 @@ class LiveCall:
         renew_at = self.clock() + 1
         while self.state is State.ACTIVE:
             now = self.clock()
+            if now >= self.idle_at:
+                self.state = State.CLOSING
+                return
             if now - self.last_mic >= 2 or self.lease.eof:
                 raise ConnectionError("microphone stalled")
-            if now - self.last_activity >= IDLE_SECONDS:
-                self.state = State.CLOSING
-                break
             if now >= renew_at:
                 if self.expected_pong is not None:
                     raise ConnectionError("lease renewal unconfirmed")
@@ -217,17 +223,17 @@ class LiveCall:
                 async with asyncio.timeout(1):
                     await self.lease.send(ping.event())
                 renew_at = now + 1
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(min(0.05, self.idle_at - self.clock()))
         async with asyncio.timeout(2):
             await self._pause()
-        if self.end_requested:
-            requested = self.clock()
-            # A provider which never falls quiet cannot hold a dismissed call forever.
-            async with asyncio.timeout(10):
-                while self.clock() - max(requested, self.last_activity) < FAREWELL_GAP:
-                    await asyncio.sleep(0.05)
+        requested = self.clock()
+        limit = min(requested + 10, self.idle_at)
+        while self.clock() < min(limit, max(requested, self.audible_until) + FAREWELL_GAP):
+            await asyncio.sleep(0.05)
 
     async def _drain(self) -> None:
+        async with asyncio.timeout(2):
+            await self._pause()
         if self.speaking:
             self.played.clear()
             async with asyncio.timeout(4):

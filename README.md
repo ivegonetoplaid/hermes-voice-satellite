@@ -257,7 +257,9 @@ audio during playback. It converts the output to the device's speaker rate. GPT-
 handles the conversation instead of the classic transcription, tool, and speech pipeline.
 The gateway requests `store: false` and does not save the live audio or transcripts.
 
-The gateway ends the call after 60 seconds without detected speech or audible output.
+After 60 seconds without detected microphone speech, the gateway stops forwarding audio
+and requests session closure before it waits for queued playback. Only detected input
+speech resets the timer. Speaker output and pending work do not.
 An application can ask the current `lease.live_call` to `request_end(EndRequest.HANG_UP)`
 or `request_end(EndRequest.FAREWELL)`. This stops the microphone and lets the speaker finish.
 The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)

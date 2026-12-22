@@ -120,15 +120,18 @@ class Calls(LiveDevice):
     async def output(self, pcm):
         await self.ws.send_json({'type': 'session.output_audio.delta', 'delta': base64.b64encode(pcm).decode()})
 
-    async def drain(self):
+    async def drain(self, *, idle=False):
         await self.device_event('audio-stop')
         output = (C.c_int32 * len(self.ring))()
         self.assertGreater(self.lib.wy_session_playback_read(self.session, output, C.sizeof(output)), 0)
         self.assertTrue(any(output))
+        if idle:
+            self.assertEqual(await self.received.get(), {'type': 'session.close'})
         self.assertTrue(self.received.empty())
         self.assertEqual(self.lib.wy_session_send_played(self.session, self.link.write_fn, None), 0)
         self.flush()
-        self.assertEqual((await self.received.get())['type'], 'session.close')
+        if not idle:
+            self.assertEqual((await self.received.get())['type'], 'session.close')
         await self.device_event('run-satellite')
         await self.turn
         self.check_closed()
@@ -201,22 +204,36 @@ class Calls(LiveDevice):
         async with self.connected():
             await self.start()
             call = self.lease.live_call
-            offset = 59
-            call.clock = lambda: time.monotonic() + offset
-            self.send_mic(bytes(320))
-            await self.expect_mic(bytes(320))
+            now = time.monotonic() + 59
+            call.clock = lambda: now
+            noise = b'\x01\x00' * 160
+            for _ in range(4):
+                self.send_mic(noise)
+                await self.expect_mic(noise)
             await self.device_event('ping')
             await self.output(b'\x01\x01' * 160)
             await self.device_event('audio-start')
             await self.device_event('audio-chunk')
-            offset = 61
-            self.send_mic(bytes(320))
-            await self.expect_mic(bytes(320))
-            await self.device_event('ping')
             await self.output(bytes(320))
             await self.device_event('audio-chunk')
-            offset = 120
+            now += 1.1
             self.send_mic(bytes(320))
-            await self.expect_mic(bytes(320))
             await self.device_event('pause-satellite')
-            await self.drain()
+            await self.drain(idle=True)
+
+    def test_speech_extends_call(self):
+        asyncio.run(asyncio.wait_for(self.speech(), 6))
+
+    async def speech(self):
+        async with self.connected():
+            await self.start()
+            now = time.monotonic() + 59
+            self.lease.live_call.clock = lambda: now
+            with patch.object(live.SileroVad, 'is_speech', return_value=True):
+                self.send_mic(bytes(320))
+                await self.expect_mic(bytes(320))
+            await self.device_event('ping')
+            now += 1.1
+            self.send_mic(bytes(320))
+            await self.device_event('ping')
+            await self.expect_mic(bytes(320))
