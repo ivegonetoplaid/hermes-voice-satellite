@@ -1,5 +1,19 @@
 # Hermes Voice Satellite
 
+> This is a personal, noncommercial fork of
+> [Hermes Voice Satellite](https://github.com/omgitsgela/hermes-voice-satellite)
+> by [omgitsgela](LICENSE#L3) and contributors. The original work remains under the
+> [PolyForm Noncommercial License 1.0.0](LICENSE). [Third-party components](THIRD-PARTY.md)
+> keep their own terms.
+>
+> **Our goal is live, two-way conversation through the Satellite Gateway.** For example,
+> you could interrupt a spoken answer with "I meant Tuesday, not Thursday" without repeating
+> the wake word. This opt-in mode is not available yet.
+>
+> We plan to start with a Wi-Fi satellite that pairs an ESP32-S3 with a reSpeaker XVF3800
+> at 48 kHz. GPT-Live is the intended first backend. We'll keep the original defaults and
+> offer small, reusable changes upstream.
+
 A wake-word voice frontend for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a small
 satellite device in the room listens for a wake word, streams audio to a host, and the host does the
 speech recognition, the model call and the speech synthesis, then speaks the answer back through the
