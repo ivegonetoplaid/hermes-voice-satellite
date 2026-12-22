@@ -1,0 +1,5 @@
+[tool.mutmut]
+source_paths = ["satellite_gateway/"]
+only_mutate = ["satellite_gateway/satellite.py"]
+also_copy = ["test-bed/", "scripts/"]
+pytest_add_cli_args_test_selection = ["test-bed/test_gateway.py"]

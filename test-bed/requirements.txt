@@ -1,0 +1,6 @@
+wyoming==1.10.2
+piper-tts==1.8.0
+numpy
+audioop-lts==0.2.2; python_version >= '3.13'
+pytest==9.1.1
+mutmut==3.8.0

@@ -1,0 +1,42 @@
+# Classic audio contracts
+
+## wake
+
+Harm: Arming the satellite starts sending microphone audio before a wake, or a wake sends no audio.
+
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, wy_session_wake()
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, wy_session_send_audio()
+
+Check: `test_classic.py` checks for zero bytes before wake and exact mono PCM after wake.
+`scripts/test_esp32_wake_integration.py` feeds scores below and above the detection threshold.
+
+## stop
+
+Harm: The microphone keeps sending after a transcript, a pause, or a missing response.
+
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, wy_session_step()
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, stop_streaming()
+Where: firmware/esp32/components/wyoming_session/wyoming_session.c, wy_session_send_audio()
+
+Check: `test_classic.py` expects `streaming-stopped` and no further samples.
+Without a transcript, the device forwards 2,999 chunks and refuses chunk 3,000.
+
+## disconnect
+
+Harm: Capture keeps writing to a discarded connection.
+
+Where: firmware/esp32/components/gateway_supervisor/gateway_supervisor.c, link_down()
+
+Check: `test_classic.py` ends the link during capture with EOF or a read error.
+A subsequent microphone write must fail without sending bytes.
+
+## gateway
+
+Harm: The gateway sends the wrong control frame or an incompatible playback format.
+
+Where: satellite_gateway/satellite.py, SatelliteClient.run()
+Where: satellite_gateway/satellite.py, SatelliteClient.pause()
+Where: satellite_gateway/satellite.py, SatelliteClient.out_format()
+
+Check: `test_gateway.py` verifies the control frames and the default and device-specific formats.
+`test_classic.py` sends a captured sample back through the gateway and drains the C playback buffer before acknowledging playback.

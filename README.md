@@ -242,6 +242,9 @@ those scripts do, for reference and for a device you want to wire by hand.
 
 ## Verify
 
+For an offline check, follow the [classic audio tests](test-bed/README.md).
+They use synthetic samples and a host C compiler. The checks below need a running installation.
+
 ```bash
 # the Satellite Gateway is alive and connected
 systemctl --user status hermes-voice-satellite-gateway.service
