@@ -32,6 +32,8 @@ at a time and runs mutmut against the Python client. A fault that no longer matc
 The tests use generated samples, a socket pair, a loopback registry on an ephemeral port,
 and the host build of the ESP32 session and supervisor. The framing test imports Piper but replaces synthesis.
 The continuous tests use the bundled Silero model for idle detection and a local WebSocket
-server with a dummy key. They exercise the gateway and C session, including a mute status
-change and transport loss. They do not test a paid provider, a physical mute button,
-wake recognition, or the sound from a speaker.
+server with a dummy key. A loopback Chat Completions endpoint returns scripted decisions
+for synthetic transcript fragments. The tests exercise the gateway and C session, including
+the opt-in hangup path, late replies, mute status changes, and transport loss. They do not
+test model judgment, a paid provider, a physical mute button, wake recognition, or the
+sound from a speaker.

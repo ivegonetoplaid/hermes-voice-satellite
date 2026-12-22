@@ -260,13 +260,35 @@ The gateway requests `store: false` and does not save the live audio or transcri
 After 60 seconds without detected microphone speech, the gateway stops forwarding audio
 and requests session closure before it waits for queued playback. Only detected input
 speech resets the timer. Speaker output and pending work do not.
-An application can ask the current `lease.live_call` to `request_end(EndRequest.HANG_UP)`
-or `request_end(EndRequest.FAREWELL)`. This stops the microphone and lets the speaker finish.
-The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
+Mute or link loss ends the call without waiting for a farewell.
+
+### Optional spoken hangup
+
+By default the gateway sends no transcript to another model. To recognize a dismissal
+such as "hang up" or a farewell such as "alright, talk to you later", set both of these
+in `satellite-gateway.env`:
+
+- `VOICE_LIVE_END_PORT`: the port of an existing local inference server on `127.0.0.1`.
+- `VOICE_LIVE_END_MODEL`: the name of a local model on that server.
+
+Use a **tool-free server with no logging, retention, or forwarding**. Do not use an agent
+gateway or a proxy to a hosted model. The server must accept unauthenticated HTTP at
+`/v1/chat/completions`, strict JSON Schema output, `store: false`, and `tool_choice: none`.
+The gateway cannot verify the server's retention policy. It sends no audio or provider key
+to that endpoint and does not follow redirects.
+
+GPT-Live handles ordinary conversation. The gateway asks it to [delegate](https://developers.openai.com/api/docs/guides/live-delegation)
+only when the caller wants to leave. A delegation contains no intent. The gateway checks
+recent caller transcript fragments against a conservative set of English closing phrases.
+Only a candidate quote and the call and delegation IDs go to the local model. Its reply
+must match all three and classify the quote as a dismissal or farewell. Thanks alone never
+qualifies. New speech invalidates a pending decision. If a phrase goes unrecognized or
+the backend fails, the idle timer still applies. Real model accuracy is untested.
+
+An accepted decision stops the microphone. The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
 has no audio-finished event. The gateway allows a one-second quiet gap for final audio,
-with a ten-second limit after dismissal, then waits for the device's `played` event.
-No backend issues those typed requests yet. Neither spoken thanks nor a generic client
-delegation triggers a hangup. Mute or link loss ends the call without waiting for a farewell.
+up to ten seconds, then waits up to four seconds for queued playback and the device's
+`played` event. The idle deadline takes priority over both waits.
 
 ## Verify
 
