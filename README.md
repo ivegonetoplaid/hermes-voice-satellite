@@ -6,14 +6,10 @@
 > [PolyForm Noncommercial License 1.0.0](LICENSE). [Third-party components](THIRD-PARTY.md)
 > keep their own terms.
 >
-> **Our goal is live, two-way conversation through the Satellite Gateway.** For example,
-> you could interrupt a spoken answer with "I meant Tuesday, not Thursday" without repeating
-> the wake word. This opt-in mode is not available yet.
->
-> The original project already supports a Wi-Fi satellite with an ESP32-S3 and a reSpeaker
-> XVF3800 using 48 kHz I²S. We plan to build live conversation on that support, with
-> GPT-Live as the first backend. We'll keep the original defaults and offer small,
-> reusable changes upstream.
+> This fork adds [experimental continuous audio](#continuous-audio) for the ESP32-S3
+> and reSpeaker XVF3800. One local wake opens a two-way GPT-Live session through the
+> Satellite Gateway. Tests use a local provider and generated audio. The default and
+> the Raspberry Pi path remain the classic voice loop described below.
 
 A wake-word voice frontend for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a small
 satellite device in the room listens for a wake word, streams audio to a host, and the host does the
@@ -240,9 +236,39 @@ those scripts do, for reference and for a device you want to wire by hand.
    `Requires=` relationships: restarting the shim or the LED service bounces the satellite, and the
    satellite does not come back on its own.
 
+## Continuous audio
+
+**Real sessions send room audio to OpenAI and cost money.** For an offline check, use
+the [test bed](test-bed/README.md) without a key. No hardware or provider trial has
+verified this mode.
+
+Both sides must opt in. Build the ESP32 firmware with `idf.py -D CONTINUOUS_AUDIO=ON build`
+in `firmware/esp32`. The gateway requires Python 3.11 or newer, an existing trusted registry
+connection, `VOICE_CONTINUOUS_AUDIO=1`, and `OPENAI_API_KEY` in the gateway process environment.
+Keep the key off the device. To restore classic behavior, unset the gateway flag.
+
+Only a winning local wake can start the call. The device requests a fresh read of the
+XVF3800 mute status outside the audio tasks. A muted, invalid, or stale reading stops
+continuous capture. The device also stops if the gateway fails to renew its five-second
+lease. Neither a reconnect nor a remote wake starts a call.
+
+The gateway streams 16 kHz mono PCM in both directions, including silence and microphone
+audio during playback. It converts the output to the device's speaker rate. GPT-Live
+handles the conversation instead of the classic transcription, tool, and speech pipeline.
+The gateway requests `store: false` and does not save the live audio or transcripts.
+
+The gateway ends the call after 60 seconds without detected speech or audible output.
+An application can ask the current `lease.live_call` to `request_end(EndRequest.HANG_UP)`
+or `request_end(EndRequest.FAREWELL)`. This stops the microphone and lets the speaker finish.
+The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
+has no audio-finished event. The gateway allows a one-second quiet gap for final audio,
+with a ten-second limit after dismissal, then waits for the device's `played` event.
+No backend issues those typed requests yet. Neither spoken thanks nor a generic client
+delegation triggers a hangup. Mute or link loss ends the call without waiting for a farewell.
+
 ## Verify
 
-For an offline check, follow the [classic audio tests](test-bed/README.md).
+For an offline check, follow the [audio tests](test-bed/README.md).
 They use synthetic samples and a host C compiler. The checks below need a running installation.
 
 ```bash
