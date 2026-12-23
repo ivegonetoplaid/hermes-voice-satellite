@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
+import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum, auto
+from weakref import ref
 
 import aiohttp
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
@@ -25,6 +30,12 @@ PLAYOUT_SECONDS = 4
 IDLE_SECONDS = 60
 # Live has no output-done event. Leave a quiet interval for the last audio deltas.
 FAREWELL_GAP = 1.0
+MAX_APPEND_BYTES = 500
+CONTEXT_QUEUE = 4
+# An append may cancel the spoken acknowledgment of a delegation, so hold appends after one is created.
+ACK_HOLD_SECONDS = 1.0
+HOOK_BUDGET_SECONDS = 0.1
+_LOGGER = logging.getLogger(__name__)
 
 
 class State(Enum):
@@ -34,10 +45,63 @@ class State(Enum):
     CLOSED = auto()
 
 
+@dataclass(frozen=True)
+class LiveInfo:
+    device_id: str
+    generation: int
+
+
+class LivePort:
+    """Convenience API for trusted in-process code, not a permission boundary."""
+
+    def __init__(self, call: LiveCall):
+        self._call = ref(call)
+
+    @property
+    def active(self) -> bool:
+        call = self._call()
+        return call is not None and call.hooks is not None and call.state is State.ACTIVE and call.clock() < call.idle_at
+
+    def clock(self) -> float:
+        call = self._call()
+        return call.clock() if call else time.monotonic()
+
+    def append_context(self, content: str, valid: Callable[[], bool] | None = None) -> bool:
+        """Queue one `session.thinking.append` with a null delegation. True means queued, not sent.
+
+        `valid` runs just before the send; a false or raising result drops the event."""
+        call = self._call()
+        return call is not None and self.active and call._append_context(content, valid)
+
+
+def make_hooks(factory: Callable[[LiveInfo], object] | None, lease: LeasedSatellite) -> object | None:
+    """A missing or raising factory means no hooks, never a failed call."""
+    if factory is None:
+        return None
+    try:
+        return factory(LiveInfo(lease.device_id, lease.generation))
+    except (Exception, asyncio.CancelledError) as exc:
+        _LOGGER.warning("Live hook factory failed (%s)", type(exc).__name__)
+        return None
+
+
 class LiveCall:
-    def __init__(self, lease: LeasedSatellite, classifier: LocalClassifier | None = None):
+    def __init__(self, lease: LeasedSatellite, classifier: LocalClassifier | None = None,
+                 hooks: object | None = None):
+        """`hooks` optionally has `opened(port)`, `mic(pcm)`, `event(event)` and `closed()`.
+
+        Only trusted nonblocking handoffs may run here. A slow callback cannot be preempted.
+        Detachment stops further input but still delivers closed() once."""
         self.lease = lease
         self.classifier = classifier
+        self.hooks = hooks
+        self.hook_errors = 0
+        self.context_dropped = 0
+        self._context = asyncio.Queue[tuple[str, Callable[[], bool] | None]](CONTEXT_QUEUE)
+        self._context_task: asyncio.Task[None] | None = None
+        self._sending: asyncio.Timeout | None = None
+        self._context_seq = 0
+        self._ack_hold_until = float("-inf")
         self.end_check: EndCheck | None = None
         self.clock = time.monotonic
         self.state = State.STARTED
@@ -53,15 +117,68 @@ class LiveCall:
         self.expected_pong: str | None = None
         self.end_requested = False
 
+    def _hook(self, name: str, *args: object) -> None:
+        if self.hooks is None:
+            return
+        started = time.perf_counter()
+        try:
+            if fn := getattr(self.hooks, name, None):
+                fn(*args)
+        except (Exception, asyncio.CancelledError) as exc:
+            self.hook_errors += 1
+            if self.hook_errors == 1:
+                _LOGGER.warning("Live hook %s failed (%s)", name, type(exc).__name__)
+        if time.perf_counter() - started > HOOK_BUDGET_SECONDS:
+            self.hook_errors += 1
+            self.hooks = None
+            self._stop_context()
+
+    def _stop_context(self) -> None:
+        if self._context_task:
+            self._context_task.cancel()
+        while not self._context.empty():
+            self._context.get_nowait()
+            self.context_dropped += 1
+
+    def _append_context(self, content: str, valid: Callable[[], bool] | None) -> bool:
+        if not isinstance(content, str) or len(content) > MAX_APPEND_BYTES or not content.strip():
+            return False
+        try:
+            if len(content.encode()) > MAX_APPEND_BYTES:
+                return False
+            self._context.put_nowait((content, valid))
+        except (UnicodeEncodeError, asyncio.QueueFull):
+            return False
+        return True
+
+    def _holding_ack(self) -> bool:
+        return self.clock() < self._ack_hold_until or bool(self.end_check and self.end_check.pending)
+
+    def _rejected_context(self, event: dict) -> bool:
+        error = event.get("error")
+        ids = (error.get("client_event_id") if isinstance(error, dict) else None, event.get("client_event_id"))
+        return any(isinstance(i, str) and re.fullmatch(r"ctx-[1-9][0-9]{0,15}", i)
+                   and int(i[4:]) <= self._context_seq for i in ids)
+
     def request_end(self, request: EndRequest) -> bool:
         """The trusted application calls this on the specific call it intends to end."""
         if self.state is not State.ACTIVE or self.clock() >= self.idle_at or not isinstance(request, EndRequest):
             return False
         self.state = State.CLOSING
         self.end_requested = True
+        self._stop_context()
         return True
 
     async def run(self, detection: Detection) -> None:
+        hooks = self.hooks
+        try:
+            await self._run(detection)
+        finally:
+            self.hooks = hooks
+            self._hook("closed")
+            self.hooks = None
+
+    async def _run(self, detection: Detection) -> None:
         if self.state is not State.STARTED or self.lease.live_call is not None:
             raise ConnectionError("device busy")
         if self.lease.playback_lock.locked():
@@ -176,11 +293,18 @@ class LiveCall:
                  asyncio.create_task(self._watch(wake))]
         if self.end_check:
             tasks.append(asyncio.create_task(self.end_check.run(client, self.request_end)))
+        if self.hooks is not None:
+            self._context_task = asyncio.create_task(self._send_context(ws))
+            self._hook("opened", LivePort(self))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
+            self.state = State.CLOSING
+            self._stop_context()
+            if self._context_task:
+                tasks.append(self._context_task)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -192,15 +316,43 @@ class LiveCall:
                 async with asyncio.timeout(2):
                     await ws.send_json({"type": "session.input_audio.append",
                                         "audio": base64.b64encode(pcm).decode("ascii")})
+                self._hook("mic", pcm)
+
+    async def _send_context(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        while True:
+            content, valid = await self._context.get()
+            try:
+                if (not self.mic.empty() or self._holding_ack() or (valid is not None and not valid())
+                        or self.state is not State.ACTIVE or self.clock() >= self.idle_at):
+                    self.context_dropped += 1
+                    continue
+                self._context_seq += 1
+                async with asyncio.timeout(HOOK_BUDGET_SECONDS) as self._sending:
+                    await ws.send_json({"type": "session.thinking.append", "event_id": f"ctx-{self._context_seq}",
+                                        "delegation_id": None, "content": content})
+            except Exception as exc:
+                self.context_dropped += 1
+                _LOGGER.warning("Live context dropped (%s)", type(exc).__name__)
+            finally:
+                self._sending = None
 
     async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
             event = await ws.receive_json()
+            if event.get("type") == "error" and self._rejected_context(event):
+                self._hook("event", event)
+                continue
             if event.get("type") in ("error", "session.closed"):
                 raise ConnectionError("live session ended")
             if event.get("type") != "session.output_audio.delta":
-                if self.end_check and self.state is State.ACTIVE:
-                    self.end_check.receive(event)
+                if self.state is State.ACTIVE:
+                    if event.get("type") == "session.delegation.created":
+                        self._ack_hold_until = self.clock() + ACK_HOLD_SECONDS
+                        if self._sending and not self._sending.expired():
+                            self._sending.reschedule(0)
+                    if self.end_check:
+                        self.end_check.receive(event)
+                    self._hook("event", event)
                 continue
             pcm = base64.b64decode(event["delta"], validate=True)
             if not pcm or len(pcm) % 2:

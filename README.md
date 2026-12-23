@@ -262,6 +262,22 @@ and requests session closure before it waits for queued playback. Only detected 
 speech resets the timer. Speaker output and pending work do not.
 Mute or link loss ends the call without waiting for a farewell.
 
+### Optional application callbacks
+
+The gateway installs no callbacks by default. A trusted application can set
+`VoiceLoop.live_hooks` on its loop instance to a factory that takes `LiveInfo`
+with the device ID and lease generation. Return a fresh object per call. It can
+implement `opened(port)`, `mic(pcm)`, `event(event)`, and `closed()`. These run
+in the gateway process and can see audio and transcripts. The port is not a
+security boundary. Use only nonblocking handoffs, including in the factory and
+validity checks. A slow callback can block the event loop before it detaches.
+`closed()` runs even after detachment or a failed start. Cancel outstanding work there.
+
+`port.append_context(text, valid)` queues a best-effort `session.thinking.append`
+for this call only. A true result means queued, not delivered. The gateway drops
+hints under load, on close, during a delegation acknowledgment window, or if the
+optional `valid()` check fails. An append can cancel a pending automatic acknowledgment.
+
 ### Optional spoken hangup
 
 By default the gateway sends no transcript to another model. To recognize a dismissal

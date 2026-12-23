@@ -24,7 +24,7 @@ from satellite_gateway.loop import VoiceLoop
 from test_continuous import LiveDevice, MUTED
 
 
-class Calls(LiveDevice):
+class CallFixture(LiveDevice):
     ws: web.WebSocketResponse
     lease: LeasedSatellite
 
@@ -188,6 +188,8 @@ class Calls(LiveDevice):
         self.assertIsNone(self.lease.live_call)
         self.assertIsNone(self.gateway.turn_owner)
 
+
+class Calls(CallFixture):
     def test_duplex(self):
         asyncio.run(asyncio.wait_for(self.duplex(), 8))
 

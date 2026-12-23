@@ -84,7 +84,7 @@ from satellite_gateway.config import (CAPTURE_ACTIVATION_SECONDS, GATEWAY_BASE_U
 from satellite_gateway.endpointing import Endpointer, EndpointResult
 from satellite_gateway.gateway import VoiceGateway, VoiceGatewayError, read_api_key
 from satellite_gateway.lease import LeasedSatellite
-from satellite_gateway.live import LiveCall
+from satellite_gateway.live import LiveCall, make_hooks
 from satellite_gateway.live_end import LocalClassifier
 from satellite_gateway.satellite import SatelliteClient
 
@@ -177,6 +177,8 @@ class TurnStats:
 
 
 class VoiceLoop:
+    live_hooks = None  # optional: callable(LiveInfo) -> hooks for one LiveCall; see LiveCall
+
     def __init__(self, *, satellite_host: str = SATELLITE_HOST,
                  satellite_port: int = SATELLITE_PORT,
                  gateway_base_url: str = GATEWAY_BASE_URL,
@@ -1511,7 +1513,7 @@ class VoiceLoop:
                     from satellite_gateway.config import LIVE_END_MODEL, LIVE_END_PORT
 
                     classifier = LocalClassifier.configured(LIVE_END_PORT, LIVE_END_MODEL)
-                    await LiveCall(self.sat, classifier).run(detection)
+                    await LiveCall(self.sat, classifier, make_hooks(self.live_hooks, self.sat)).run(detection)
                 except Exception as exc:
                     # Transport exceptions can include headers or provider payloads.
                     _LOGGER.warning("Live audio stopped (%s)", type(exc).__name__)

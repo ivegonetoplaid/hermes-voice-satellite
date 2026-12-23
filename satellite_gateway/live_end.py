@@ -177,8 +177,9 @@ class EndCheck:
             if pending is None or self.pending is not pending:
                 continue
             evidence = self._evidence(pending)
-            if evidence is None:
-                continue
-            intent = await self.classifier.decide(client, evidence)
-            if intent is not None and self.pending is pending and not self.text:
-                request_end(intent)
+            if evidence is not None:
+                intent = await self.classifier.decide(client, evidence)
+                if intent is not None and self.pending is pending and not self.text:
+                    request_end(intent)
+            if self.pending is pending:
+                self.pending = None
