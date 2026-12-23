@@ -36,6 +36,8 @@ FAULTS = (
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if False:', 'speech_extends_call'),
     ('call', LIVE, 'self.audible_until = self.output_until', 'self.idle_at = self.output_until + IDLE_SECONDS', 'idle'),
     ('call', END, 'ARRIVAL_SECONDS = 1.2', 'ARRIVAL_SECONDS = 0.25', 'delayed_goodbye'),
+    ('call', END, 'SETTLE_SECONDS = 0.3', 'SETTLE_SECONDS = 0',
+     'test_live_end.py::Corrections::test_correction_after_arrival_window'),
     ('call', END, 'CLOSING.fullmatch(phrase)', 'CLOSING.match(phrase)', 'refused_decisions'),
     ('call', END, '"target": "client"', '"target": _', 'refused_decisions'),
     ('call', END, 'key not in self.seen', 'True', 'refused_decisions'),
@@ -109,7 +111,9 @@ def injected_faults(tree):
             raise ValueError(f'cannot uniquely place fault in {file}: {old}')
         path.write_text(source.replace(old, new))
         case = f'test-bed/test_classic.py::ClassicTests::test_{test}'
-        if spot == 'live':
+        if '::' in test:
+            case = f'test-bed/{test}'
+        elif spot == 'live':
             case = f'test-bed/test_continuous.py::LeaseTests::test_{test}'
         elif spot == 'call':
             case = f'test-bed/test_live.py::Calls::test_{test}'
