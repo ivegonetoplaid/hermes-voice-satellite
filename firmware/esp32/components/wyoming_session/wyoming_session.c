@@ -426,6 +426,11 @@ static int expired(const wy_session *s, int64_t now) {
     return now >= s->expires_us || now >= s->clear_until_us;
 }
 
+static void announce_phase(wy_session *session, int phase)
+{
+    if (session && session->phase_notify) session->phase_notify(session->phase_user, phase);
+}
+
 int wy_session_check_mute(wy_session *s, int64_t sampled_us, const uint8_t *reply,
                           size_t len, wy_write_fn write_fn, void *ctx) {
     if (!s || !s->now_us || !write_fn) return WY_INVALID;
@@ -436,9 +441,10 @@ int wy_session_check_mute(wy_session *s, int64_t sampled_us, const uint8_t *repl
     s->clear_until_us = 0;
     if (sampled_us <= now && mute_clear(reply, len))
         s->clear_until_us = sampled_us + WY_MUTE_FRESH_US;
-    if (s->live_armed && s->streaming && (stale || expired(s, now)))
-        result = stop_locked(s, write_fn, ctx);
+    int stopped = s->live_armed && s->streaming && (stale || expired(s, now));
+    if (stopped) result = stop_locked(s, write_fn, ctx);
     writer_unlock(s);
+    if (stopped) announce_phase(s, WY_PHASE_IDLE);
     return result;
 }
 
@@ -446,6 +452,7 @@ static int answer_ping(wy_session *s, const cJSON *data, wy_write_fn write_fn, v
     int result = writer_lock(s);
     if (result) return result;
     char response[64] = {0};
+    int stopped = 0;
     if (s->live_armed && s->streaming) {
         int64_t now = s->now_us();
         const cJSON *text = cJSON_GetObjectItemCaseSensitive(data, "text");
@@ -453,6 +460,7 @@ static int answer_ping(wy_session *s, const cJSON *data, wy_write_fn write_fn, v
         snprintf(expected, sizeof(expected), "live:%u:%u", s->wake_id, s->renewal + 1);
         if (expired(s, now)) {
             result = stop_locked(s, write_fn, ctx);
+            stopped = 1;
         } else if (cJSON_IsString(text) && !strcmp(text->valuestring, expected)) {
             s->renewal++;
             s->expires_us = now + WY_LIVE_LEASE_US;
@@ -461,6 +469,7 @@ static int answer_ping(wy_session *s, const cJSON *data, wy_write_fn write_fn, v
     }
     if (!result) result = wy_send(write_fn, ctx, "pong", response[0] ? response : NULL, NULL, 0);
     writer_unlock(s);
+    if (stopped) announce_phase(s, WY_PHASE_IDLE);
     return result;
 }
 
@@ -549,14 +558,6 @@ int wy_session_set_config(wy_session *session,
     session->config_handler = handler;
     session->config_user = config;
     return WY_OK;
-}
-
-/* Announce a phase to the presentation layer. Called only from wy_session_step -- the LINK task,
- * never the realtime playback pump -- so a device that lights its ring does so off the audio
- * path. A missing callback is not an error: the core does not require a presentation. */
-static void announce_phase(wy_session *session, int phase)
-{
-    if (session && session->phase_notify) session->phase_notify(session->phase_user, phase);
 }
 
 void wy_session_set_phase_notify(wy_session *session,
