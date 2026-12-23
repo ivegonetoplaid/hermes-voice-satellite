@@ -4,7 +4,7 @@ import asyncio
 import ctypes as C
 from contextlib import asynccontextmanager
 
-from wyoming.event import Event, async_read_event
+from wyoming.event import Event, async_read_event, read_event
 from wyoming.ping import Ping
 from wyoming.wake import Detection
 
@@ -16,6 +16,9 @@ from test_classic import Device
 CLEAR = bytes([0, 1, 0, 1, 0, 1])
 MUTED = bytes([0, 0, 1, 0, 0, 0])
 ARM = Event(type='run-satellite', data={'continuous': True})
+PHASE_NOTIFY = C.CFUNCTYPE(None, C.c_void_p, C.c_int)
+WY_PHASE_IDLE = 4
+WY_PHASE_VOICE = 5
 
 
 class LiveDevice(Device):
@@ -29,6 +32,10 @@ class LiveDevice(Device):
     def sample(self, reply=CLEAR, age=0):
         self.assertEqual(self.lib.wy_session_check_mute(
             self.session, self.now() - age, reply, len(reply or b''), self.link.write_fn, None), 0)
+
+    def frame_data(self, kind):
+        self.wire.seek(0)
+        return [event.data for event in iter(lambda: read_event(self.wire), None) if event.type == kind]
 
     def flush(self):
         self.writer.write(self.wire.getvalue())
@@ -61,7 +68,106 @@ class LiveDevice(Device):
             await server.stop()
 
 
+class StopTests(LiveDevice):
+    def setUp(self):
+        super().setUp()
+        self.phases = []
+        self.notify = PHASE_NOTIFY(lambda _, phase: self.phases.append(phase))
+        self.lib.wy_session_set_phase_notify.argtypes = [C.c_void_p, PHASE_NOTIFY, C.c_void_p]
+        self.lib.wy_session_set_phase_notify.restype = None
+        self.lib.wy_session_set_phase_notify(self.session, self.notify, None)
+
+    def start_live(self):
+        self.receive(ARM)
+        self.sample()
+        self.wake()
+        self.assertEqual(self.events(), ['detection', 'run-pipeline', 'streaming-started'])
+        self.assertEqual(self.phases, [WY_PHASE_VOICE])
+        self.phases.clear()
+
+    def check_idle(self):
+        self.assertEqual(self.phases, [WY_PHASE_IDLE])
+        self.check_closed()
+        self.receive(Event(type='pause-satellite'))
+        self.receive(ARM)
+        self.check_closed()
+        self.assertEqual(self.phases, [WY_PHASE_IDLE])
+
+    def test_mute_returns_to_idle_once(self):
+        self.start_live()
+        self.sample(MUTED)
+        self.assertEqual(self.events(), ['streaming-stopped'])
+        self.check_idle()
+
+    def test_ping_at_lease_expiry_returns_to_idle_once(self):
+        self.start_live()
+        for _ in range(4):
+            self.link.clock.value += 1_000_000
+            self.sample()
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.phases, [])
+        self.link.clock.value += 1_000_000
+        self.receive(Ping(text='live:1:1').event())
+        self.assertEqual(self.events(), ['streaming-stopped', 'pong'])
+        self.check_idle()
+
+    def test_classic_stream_ignores_live_mute_and_ping(self):
+        self.receive(Event(type='run-satellite'))
+        self.wake()
+        self.link.clock.value += 5_000_000
+        self.sample(MUTED)
+        self.receive(Ping(text='live:1:1').event())
+        self.assertEqual(self.mic(bytes(320)), 0)
+        self.assertEqual(self.events(), ['detection', 'run-pipeline', 'streaming-started', 'pong', 'audio-chunk'])
+        self.assertEqual(self.phases, [WY_PHASE_VOICE])
+
+
 class LeaseTests(LiveDevice):
+    def test_two_wakes_on_one_connection(self):
+        for wake_id in (1, 2):
+            self.receive(ARM)
+            self.sample()
+            self.wake()
+            self.assertEqual(self.frame_data('streaming-started'), [{'live_wake': wake_id}])
+            self.events()
+            if wake_id == 2:
+                self.receive(Ping(text='live:1:2').event())
+                self.assertEqual(self.frame_data('pong'), [{}])
+                self.events()
+            renewal = f'live:{wake_id}:1'
+            self.receive(Ping(text=renewal).event())
+            self.assertEqual(self.frame_data('pong'), [{'text': renewal}])
+            self.assertEqual(self.mic(bytes(320)), 0)
+            self.receive(Event(type='pause-satellite'))
+            self.assertEqual(self.events(), ['pong', 'audio-chunk', 'streaming-stopped'])
+            self.check_closed()
+
+    def test_mute_age_starts_at_read(self):
+        self.receive(ARM)
+        self.link.clock.value += 1_500_000
+        self.sample(age=1_500_000)
+        self.wake()
+        self.events()
+        self.link.clock.value += 499_999
+        self.assertEqual(self.mic(bytes(320)), 0)
+        self.link.clock.value += 1
+        self.assertEqual(self.mic(bytes(320)), -1)
+        self.assertEqual(self.events(), ['audio-chunk', 'streaming-stopped'])
+        self.check_closed()
+
+    def test_late_ping_cannot_restart_capture(self):
+        self.receive(ARM)
+        self.sample()
+        self.wake()
+        self.events()
+        self.link.clock.value += 5_000_000
+        self.sample()
+        self.assertEqual(self.events(), ['streaming-stopped'])
+        self.receive(Ping(text='live:1:1').event())
+        self.assertEqual(self.frame_data('pong'), [{}])
+        self.assertEqual(self.events(), ['pong'])
+        self.check_closed()
+
     def test_mute(self):
         self.receive(ARM)
         for reply in (None, MUTED, bytes(5), bytes([64, 0, 0, 0, 0, 0]), CLEAR[:-1] + b'\xff'):
