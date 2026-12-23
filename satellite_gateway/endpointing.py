@@ -34,8 +34,6 @@ import math
 from dataclasses import dataclass
 from typing import Deque, Optional
 
-import webrtcvad
-
 _LOGGER = logging.getLogger("satellite_gateway.endpointing")
 
 _DEFAULT_RATE = 16000

@@ -1,4 +1,4 @@
-"""Run the classic audio checks in a disposable source tree. Never waive a survivor."""
+"""Run audio checks in a disposable source tree. Never waive a survivor."""
 
 import argparse
 import json
@@ -17,13 +17,37 @@ SUITES = ('esp32_session', 'esp32_audio', 'esp32_wake_integration', 'esp32_wire'
 COMPONENTS = Path('firmware/esp32/components')
 SESSION = COMPONENTS / 'wyoming_session/wyoming_session.c'
 SUPERVISOR = COMPONENTS / 'gateway_supervisor/gateway_supervisor.c'
+LIVE = Path('satellite_gateway/live.py')
+END = Path('satellite_gateway/live_end.py')
 FAULTS = (
     ('wake', SESSION, 'session->paused = 0;', 'session->paused = 0; session->streaming = 1;', 'classic_turn'),
     ('wake', SESSION, 'session->streaming = 1;', 'session->streaming = 0;', 'classic_turn'),
-    ('stop', SESSION, 'if (!result) session->streaming = 0;', 'if (!result) session->streaming = 1;', 'classic_turn'),
+    ('stop', SESSION, 'session->streaming = 0;', 'session->streaming = 1;', 'classic_turn'),
     ('stop', SESSION, '"pause-satellite"', '"ignored-pause"', 'classic_turn'),
     ('stop', SESSION, '>= WY_STREAM_MAX_FRAMES', '> WY_STREAM_MAX_FRAMES', 'missing_transcript'),
     ('disconnect', SUPERVISOR, 's->streaming = 0;', 's->streaming = 1;', 'eof'),
+    ('live', SESSION, 'reply[2] == 0', 'reply[1] == 0', 'mute'),
+    ('live', SESSION, '!local || now', 'local < 0 || now', 'mute'),
+    ('live', SESSION, 'now >= s->expires_us', 'now > s->expires_us', 'expiry'),
+    ('live', SESSION, '!strcmp(text->valuestring, expected)', '1', 'expiry'),
+    ('call', LIVE, '"store": False', '"store": True', 'duplex'),
+    ('call', LIVE, 'converter.convert(', 'AudioChunkConverter(rate, width, channels).convert(', 'duplex'),
+    ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if chunk.audio:', 'idle'),
+    ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if False:', 'speech_extends_call'),
+    ('call', LIVE, 'self.audible_until = self.output_until', 'self.idle_at = self.output_until + IDLE_SECONDS', 'idle'),
+    ('call', END, 'ARRIVAL_SECONDS = 1.2', 'ARRIVAL_SECONDS = 0.25', 'delayed_goodbye'),
+    ('call', END, 'SETTLE_SECONDS = 0.3', 'SETTLE_SECONDS = 0',
+     'test_live_end.py::Corrections::test_correction_after_arrival_window'),
+    ('call', END, '1000 or answered', '1000', 'test_live_end.py::Pairing::test_hang_up_after_short_answer'),
+    ('call', END, 'self.delegated_at - self.received_at', 'asyncio.get_running_loop().time() - self.received_at',
+     'test_live_end.py::Pairing::test_delegation_age_at_pairing'),
+    ('call', END, 'CLOSING.fullmatch(phrase)', 'CLOSING.match(phrase)', 'refused_decisions'),
+    ('call', END, '"target": "client"', '"target": _', 'refused_decisions'),
+    ('call', END, 'key not in self.seen', 'True', 'refused_decisions'),
+    ('call', END, 'self.end_ms <= self.previous_offset_ms', 'False', 'refused_decisions'),
+    ('call', END, 'self.offset_ms - self.end_ms', '0', 'refused_decisions'),
+    ('call', LIVE, 'self.end_check.caller_spoke()', 'pass', 'late_decision'),
+    ('hooks', LIVE, 'self.clock() < self._ack_hold_until', 'False', 'context_waits_out_a_delegation_acknowledgment'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 
@@ -37,7 +61,7 @@ def protected_methods():
         path = Path(file)
         if path == GATEWAY:
             methods.append(function.removesuffix('()').replace('.', 'ǁ'))
-        elif path not in (SESSION, SUPERVISOR) or function.removesuffix(')') not in path.read_text():
+        elif path not in (SESSION, SUPERVISOR, LIVE, END) or function.removesuffix(')') not in path.read_text():
             raise ValueError(f'unknown target: {line}')
     if not methods:
         raise ValueError('no gateway mutation targets')
@@ -53,7 +77,7 @@ def copy_sources(tree):
                 *(f'scripts/test_{name}.py' for name in (*SUITES, 'lease')),
                 'firmware/esp32/main', str(COMPONENTS), 'test-bed').split('\0')
     for name in paths:
-        if Path(name).suffix not in {'.py', '.c', '.h', '.toml'}:
+        if Path(name).suffix not in {'.py', '.c', '.h', '.toml'} and name != 'satellite_gateway/vendor/silero_vad_v6.onnx':
             continue
         if Path(name).is_symlink():
             raise ValueError(f'expected a regular source file: {name}')
@@ -82,7 +106,7 @@ def baseline(tree):
     return True
 
 
-def firmware_faults(tree):
+def injected_faults(tree):
     for spot, file, old, new, test in FAULTS:
         path = tree / file
         source = path.read_text()
@@ -90,6 +114,14 @@ def firmware_faults(tree):
             raise ValueError(f'cannot uniquely place fault in {file}: {old}')
         path.write_text(source.replace(old, new))
         case = f'test-bed/test_classic.py::ClassicTests::test_{test}'
+        if '::' in test:
+            case = f'test-bed/{test}'
+        elif spot == 'live':
+            case = f'test-bed/test_continuous.py::LeaseTests::test_{test}'
+        elif spot == 'call':
+            case = f'test-bed/test_live.py::Calls::test_{test}'
+        elif spot == 'hooks':
+            case = f'test-bed/test_live_hooks.py::Hooks::test_{test}'
         result = run(tree, '-m', 'pytest', '-q', '--junitxml=fault.xml', case)
         path.write_text(source)
         failure = ElementTree.parse(tree / 'fault.xml').find('.//failure')
@@ -163,7 +195,7 @@ def main():
         copy_sources(tree)
         passed = baseline(tree)
         if passed:
-            for spot, mutant in [*firmware_faults(tree), *python_results(tree, head is not None)]:
+            for spot, mutant in [*injected_faults(tree), *python_results(tree, head is not None)]:
                 print(f'survivor [{spot or "report only"}] {mutant}')
                 if spot:
                     survivors.append(dict(spot=spot, mutant=mutant, explained=False))

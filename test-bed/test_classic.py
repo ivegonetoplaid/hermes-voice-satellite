@@ -14,7 +14,7 @@ from scripts import test_esp32_supervisor as host
 from scripts.test_lease import leased_pair
 
 
-class ClassicTests(unittest.TestCase):
+class Device(unittest.TestCase):
     def setUp(self):
         harness = host.SupervisorTests()
         self.addCleanup(harness.doCleanups)
@@ -32,9 +32,12 @@ class ClassicTests(unittest.TestCase):
         self.link.write_fn = host.IO(lambda _, p, n: self.wire.write(C.string_at(p, n)))
         self.sup = harness.run_supervisor(lib, self.link)
         self.session = lib.gateway_supervisor_session(self.sup)
+        self.register()
+
+    def register(self):
         self.link.add(0, [Event(type='describe'), Event(type='hermes.register.ok', data={
             'device_id': 'control-fixture', 'protocol_version': 1})])
-        self.assertEqual(lib.gateway_supervisor_step(self.sup), 0)
+        self.assertEqual(self.lib.gateway_supervisor_step(self.sup), 0)
         self.assertEqual(self.events(), ['info', 'hermes.register'])
 
     def events(self):
@@ -60,6 +63,8 @@ class ClassicTests(unittest.TestCase):
         self.assertEqual(self.lib.wy_session_wake(
             self.session, b'test', -1, -1.0, self.link.write_fn, None), 0)
 
+
+class ClassicTests(Device):
     def test_eof(self):
         self.check_lost_host()
 

@@ -1,4 +1,4 @@
-# Check classic audio offline
+# Check classic and continuous audio offline
 
 Run these commands at the root of a Linux checkout with Git, `cc` with C11 support,
 GNU `timeout`, and Python 3.11 or 3.13. Use a separate test environment.
@@ -26,10 +26,14 @@ Both commands return 0 on success, 1 for a failed check or protected survivor, a
 `TEST_BED_QUICK_TIMEOUT` sets the quick timeout in seconds. It defaults to 1800.
 
 The runner copies tracked source files into a temporary directory. Stage new files before testing.
-It runs selected upstream host tests and the lease checks, then plants one C fault at a time
-and runs mutmut against the Python client. A fault that no longer matches its source stops the run.
+It runs selected upstream host tests and the lease checks, then plants one C or Python fault
+at a time and runs mutmut against the Python client. A fault that no longer matches its source stops the run.
 
 The tests use generated samples, a socket pair, a loopback registry on an ephemeral port,
 and the host build of the ESP32 session and supervisor. The framing test imports Piper but replaces synthesis.
-No installation settings, models, or audio devices are needed. These checks do not cover live conversation,
-a physical mute button, wake recognition, or the sound from a speaker.
+The continuous tests use the bundled Silero model for idle detection and a local WebSocket
+server with a dummy key. The server sends synthetic transcript fragments and client
+delegations in both orders. The tests exercise the gateway and C session, including
+spoken dismissal, optional callbacks, mute status changes, and transport loss. They do not
+test model judgment, a paid provider, a physical mute button, wake recognition, or the
+sound from a speaker.
