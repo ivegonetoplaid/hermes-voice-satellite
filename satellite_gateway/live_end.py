@@ -1,5 +1,3 @@
-"""Pair a client delegation with recent caller words on the same Live socket."""
-
 from __future__ import annotations
 
 import asyncio
@@ -42,8 +40,6 @@ def closing_phrase(text: str) -> EndRequest | None:
 
 
 class EndCheck:
-    """Live has no transcript-done event. Keep the whole candidate until the window shuts."""
-
     def __init__(self, request_end: Callable[[EndRequest], bool]):
         self.request_end = request_end
         self.seen: set[str] = set()
@@ -55,14 +51,13 @@ class EndCheck:
         self.received_at = 0.0
         self.deadline = 0.0
 
-    def cancel(self) -> None:
-        """Cancel a delegation without cutting a sentence at the delegation offset."""
+    def cancel_pending_decision(self) -> None:
         if self.pending:
             self.pending.cancel()
             self.pending = None
 
     def caller_spoke(self) -> None:
-        self.cancel()
+        self.cancel_pending_decision()
         self.received_at = float("-inf")
 
     def receive(self, event: dict) -> None:
@@ -81,7 +76,7 @@ class EndCheck:
     def _delegate(self, offset: int) -> None:
         if offset < self.offset_ms:
             return
-        self.cancel()
+        self.cancel_pending_decision()
         if offset == self.offset_ms:
             return
         self.previous_offset_ms, self.offset_ms = self.offset_ms, offset
@@ -99,9 +94,9 @@ class EndCheck:
         now = loop.time()
         if self.pending:
             if end > self.offset_ms or now >= self.deadline:
-                self.cancel()
+                self.cancel_pending_decision()
             elif now + SETTLE_SECONDS > self.deadline:
-                self.cancel()
+                self.cancel_pending_decision()
                 self.pending = loop.call_later(SETTLE_SECONDS, self._finish)
         if start - self.end_ms > 1000:
             self.text = ""
@@ -110,7 +105,7 @@ class EndCheck:
         self.received_at = now
 
     def _finish(self) -> None:
-        self.cancel()
+        self.cancel_pending_decision()
         if self.end_ms <= self.previous_offset_ms:
             return
         if not 0 <= self.offset_ms - self.end_ms <= EVIDENCE_SECONDS * 1000:

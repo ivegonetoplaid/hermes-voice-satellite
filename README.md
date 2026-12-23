@@ -292,7 +292,8 @@ Spoken dismissal depends on provider events and supported English phrases.
 The gateway asks GPT-Live to [delegate](https://developers.openai.com/api/docs/guides/live-delegation)
 only when the caller wants to leave. It requires both a client delegation and a
 recent caller transcript that matches a whole closing phrase on the same connection.
-Fragments can arrive before the delegation or up to 1.2 seconds after it. The gateway
+Live has no transcript-done event. Fragments can arrive before the delegation or
+up to 1.2 seconds after it. The gateway
 allows at least 0.3 seconds after the last fragment for corrections. New speech or
 a newer delegation cancels the pending decision. If either event is missing or the
 phrase does not match, the idle timer still applies.

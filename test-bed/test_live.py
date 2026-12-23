@@ -1,5 +1,3 @@
-"""A local primary WebSocket, the gateway wake router, and the C device on TCP."""
-
 import asyncio
 import base64
 import ctypes as C
@@ -385,7 +383,6 @@ class Calls(CallFixture):
             await self.expect_mic(bytes(320))
 
     async def closing(self, how):
-        """Play a farewell, end the call as `how`, and return the order of what the gateway did."""
         log, closed, waited = [], asyncio.Event(), asyncio.Event()
         send_json = aiohttp.ClientWebSocketResponse.send_json
 
@@ -419,7 +416,6 @@ class Calls(CallFixture):
                     now[0] = call.idle_at
                     await self.device_event('pause-satellite')
                 await self.device_event('audio-stop')
-                # Every wait below ends on a gateway action, so a missing action cannot be mistaken for a pause.
                 if how == 'dismissal':
                     seen = {asyncio.ensure_future(waited.wait()), asyncio.ensure_future(closed.wait())}
                     await asyncio.wait(seen, return_when=asyncio.FIRST_COMPLETED)
@@ -455,7 +451,7 @@ class Calls(CallFixture):
         async with self.connected():
             await self.start()
             now = time.monotonic()
-            self.lease.live_call.clock = lambda: now  # no renewal or idle deadline can end the call first
+            self.lease.live_call.clock = lambda: now
             self.lease.connection.stats.events_dropped += 1
             for _ in range(3):
                 self.send_mic(bytes(320))
@@ -473,8 +469,6 @@ class Calls(CallFixture):
 
 
 class Virtual:
-    """A clock that moves only when the call under test sleeps, and stands in for asyncio inside live."""
-
     def __init__(self, limit=30.0, tick=None):
         self.now, self.limit, self.tick = 0.0, limit, tick
 
@@ -538,8 +532,8 @@ class Timing(unittest.TestCase):
                 await call._watch(None)
             return clock.now
 
-        self.assertAlmostEqual(asyncio.run(farewell(False)), 1, delta=0.06)  # the quiet gap
-        self.assertAlmostEqual(asyncio.run(farewell(True)), 10, delta=0.06)  # the ceiling on endless audio
+        self.assertAlmostEqual(asyncio.run(farewell(False)), 1, delta=0.06)
+        self.assertAlmostEqual(asyncio.run(farewell(True)), 10, delta=0.06)
 
 
 class Opt(unittest.TestCase):

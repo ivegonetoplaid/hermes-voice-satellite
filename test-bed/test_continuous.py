@@ -1,5 +1,3 @@
-"""Exercise real device framing and the registry with generated audio and a monotonic test clock."""
-
 import asyncio
 import ctypes as C
 from contextlib import asynccontextmanager

@@ -1,5 +1,3 @@
-"""Optional LiveCall callbacks on a loopback connection."""
-
 import asyncio
 import time
 from unittest.mock import patch
@@ -9,8 +7,6 @@ from satellite_gateway import live, live_end
 
 
 class Watcher:
-    """A synthetic hook object that records what it is given."""
-
     port: live.LivePort
 
     def __init__(self):
@@ -119,7 +115,6 @@ class Hooks(test_live.CallFixture):
             await self.finish(call)
 
     async def finish(self, call):
-        """End the call and prove the close is the next thing on the wire."""
         self.assertTrue(call.request_end(live.EndRequest.HANG_UP))
         await self.device_event('pause-satellite')
         self.assertEqual(await self.received.get(), {'type': 'session.close'})

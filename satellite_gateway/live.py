@@ -1,5 +1,3 @@
-"""One primary Live WebSocket for one confirmed device wake."""
-
 from __future__ import annotations
 
 import asyncio
@@ -170,7 +168,7 @@ class LiveCall:
     def _stop_input(self) -> None:
         self.state = State.CLOSING
         if self.end_check:
-            self.end_check.cancel()
+            self.end_check.cancel_pending_decision()
             self.end_check = None
         self._stop_context()
 
@@ -222,7 +220,6 @@ class LiveCall:
             self.paused = True
 
     async def _device(self) -> None:
-        """The sole lease consumer, including during startup and playback drain."""
         vad = SileroVad(rate=RATE, threshold=SILERO_THRESHOLD)
         dropped = self.lease.connection.stats.events_dropped
         while not self.lease.eof:
@@ -369,7 +366,6 @@ class LiveCall:
             if not self.speaking:
                 await self.lease.send(AudioStart(rate, width, channels).event())
                 self.speaking = True
-            # Pace bursts at the speaker clock. Keep at most 100 ms ahead of the device.
             delay = self.output_until - self.clock() - 0.1
             if delay > 0:
                 await asyncio.sleep(delay)
