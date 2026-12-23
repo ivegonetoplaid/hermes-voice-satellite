@@ -190,6 +190,24 @@ class CallFixture(LiveDevice):
 
 
 class Calls(CallFixture):
+    def test_delayed_goodbye(self):
+        asyncio.run(asyncio.wait_for(self.delayed_goodbye(), 6))
+
+    async def delayed_goodbye(self, lag=0.5):
+        async with self.connected(local=True):
+            await self.start()
+            call = self.lease.live_call
+            self.answer(json.dumps({'call_id': 'fixture', 'delegation_id': 'late',
+                                    'quote': 'Goodbye.', 'intent': 'farewell'}))
+            await self.delegate('late', 1000)
+            await asyncio.sleep(lag)
+            await self.transcript('Goodbye.', 100, 900)
+            await asyncio.sleep(1.1)
+            self.assertNotEqual(call.state, live.State.ACTIVE, 'missed the delayed goodbye')
+            self.assertEqual(await self.received.get(), {'type': 'session.close'})
+            await self.turn
+            self.assertEqual(call.state, live.State.CLOSED)
+
     def test_duplex(self):
         asyncio.run(asyncio.wait_for(self.duplex(), 8))
 
