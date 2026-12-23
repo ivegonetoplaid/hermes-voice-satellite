@@ -243,7 +243,10 @@ the [test bed](test-bed/README.md) without a key. No hardware or provider trial 
 verified this mode.
 
 Both sides must opt in. Build the ESP32 firmware with `idf.py -D CONTINUOUS_AUDIO=ON build`
-in `firmware/esp32`. The gateway requires Python 3.11 or newer, an existing trusted registry
+in `firmware/esp32`. Provision a compatible [wake model](docs/wake-word-licensing.md)
+on the device. Without a working model the detector cannot wake on speech, and
+continuous builds ignore forced detections from the provisioning console.
+The gateway requires Python 3.11 or newer, an existing trusted registry
 connection, `VOICE_CONTINUOUS_AUDIO=1`, and `OPENAI_API_KEY` in the gateway process environment.
 Keep the key off the device. To restore classic behavior, unset the gateway flag.
 
@@ -278,28 +281,21 @@ for this call only. A true result means queued, not delivered. The gateway drops
 hints under load, on close, during a delegation acknowledgment window, or if the
 optional `valid()` check fails. An append can cancel a pending automatic acknowledgment.
 
-### Optional spoken hangup
+### End the call by voice
 
-By default the gateway sends no transcript to another model. To recognize a dismissal
-such as "hang up" or a farewell such as "alright, talk to you later", set both of these
-in `satellite-gateway.env`:
+Wake once and talk without repeating the wake word. To end the call, say "hang up",
+"that's all", or a farewell such as "alright, talk to you later", "see ya",
+"have a good night", or "I'll let you go". "Thanks, goodbye" qualifies. "Thanks"
+alone keeps the call open. Continuous mode needs no second model or extra setup.
 
-- `VOICE_LIVE_END_PORT`: the port of an existing local inference server on `127.0.0.1`.
-- `VOICE_LIVE_END_MODEL`: the name of a local model on that server.
-
-Use a **tool-free server with no logging, retention, or forwarding**. Do not use an agent
-gateway or a proxy to a hosted model. The server must accept unauthenticated HTTP at
-`/v1/chat/completions`, strict JSON Schema output, `store: false`, and `tool_choice: none`.
-The gateway cannot verify the server's retention policy. It sends no audio or provider key
-to that endpoint and does not follow redirects.
-
-GPT-Live handles ordinary conversation. The gateway asks it to [delegate](https://developers.openai.com/api/docs/guides/live-delegation)
-only when the caller wants to leave. A delegation contains no intent. The gateway checks
-recent caller transcript fragments against a conservative set of English closing phrases.
-Only a candidate quote and the call and delegation IDs go to the local model. Its reply
-must match all three and classify the quote as a dismissal or farewell. Thanks alone never
-qualifies. New speech invalidates a pending decision. If a phrase goes unrecognized or
-the backend fails, the idle timer still applies. Real model accuracy is untested.
+Spoken dismissal depends on provider events and supported English phrases.
+The gateway asks GPT-Live to [delegate](https://developers.openai.com/api/docs/guides/live-delegation)
+only when the caller wants to leave. It requires both a client delegation and a
+recent caller transcript that matches a whole closing phrase on the same connection.
+Fragments can arrive before the delegation or up to 1.2 seconds after it. The gateway
+allows at least 0.3 seconds after the last fragment for corrections. New speech or
+a newer delegation cancels the pending decision. If either event is missing or the
+phrase does not match, the idle timer still applies.
 
 An accepted decision stops the microphone. The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
 has no audio-finished event. The gateway allows a one-second quiet gap for final audio,

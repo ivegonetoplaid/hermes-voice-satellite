@@ -9,6 +9,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from enum import Enum, auto
 from weakref import ref
@@ -20,7 +21,7 @@ from wyoming.wake import Detection
 
 from satellite_gateway.config import SILERO_THRESHOLD
 from satellite_gateway.lease import LeasedSatellite, LiveWake
-from satellite_gateway.live_end import EndCheck, EndRequest, LocalClassifier
+from satellite_gateway.live_end import EndCheck, EndRequest
 from satellite_gateway.silero_vad import SileroVad
 
 PRIMARY = "wss://api.openai.com/v1/live/sessions"
@@ -86,14 +87,12 @@ def make_hooks(factory: Callable[[LiveInfo], object] | None, lease: LeasedSatell
 
 
 class LiveCall:
-    def __init__(self, lease: LeasedSatellite, classifier: LocalClassifier | None = None,
-                 hooks: object | None = None):
+    def __init__(self, lease: LeasedSatellite, *, hooks: object | None = None):
         """`hooks` optionally has `opened(port)`, `mic(pcm)`, `event(event)` and `closed()`.
 
         Only trusted nonblocking handoffs may run here. A slow callback cannot be preempted.
         Detachment stops further input but still delivers closed() once."""
         self.lease = lease
-        self.classifier = classifier
         self.hooks = hooks
         self.hook_errors = 0
         self.context_dropped = 0
@@ -164,10 +163,16 @@ class LiveCall:
         """The trusted application calls this on the specific call it intends to end."""
         if self.state is not State.ACTIVE or self.clock() >= self.idle_at or not isinstance(request, EndRequest):
             return False
-        self.state = State.CLOSING
         self.end_requested = True
-        self._stop_context()
+        self._stop_input()
         return True
+
+    def _stop_input(self) -> None:
+        self.state = State.CLOSING
+        if self.end_check:
+            self.end_check.cancel()
+            self.end_check = None
+        self._stop_context()
 
     async def run(self, detection: Detection) -> None:
         hooks = self.hooks
@@ -196,7 +201,7 @@ class LiveCall:
                 for task in done:
                     task.result()
             finally:
-                self.state = State.CLOSING
+                self._stop_input()
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -251,17 +256,15 @@ class LiveCall:
         raise ConnectionError("microphone stream ended")
 
     async def _provider(self, wake: LiveWake) -> None:
-        async with aiohttp.ClientSession() as client:
+        async with aiohttp.ClientSession() as client, AsyncExitStack() as cleanup:
             async with asyncio.timeout(3):
                 ws = await client.ws_connect(PRIMARY, heartbeat=2, headers={
                     "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
                 })
-                instructions = ("Converse directly. Say a short goodbye when dismissed. "
-                                "Thanks alone does not mean the caller is finished.")
-                if self.classifier:
-                    instructions += (" Delegation policy: The backend can only end this call. Delegate once "
-                                     "when the caller explicitly dismisses you or says a natural farewell. "
-                                     "Never delegate ordinary conversation, quoted words, or gratitude alone.")
+                cleanup.push_async_callback(ws.close)
+                instructions = ("Converse directly. The client can only end this call. Delegate once and say a "
+                                "short goodbye when the caller explicitly dismisses you or says a natural farewell. "
+                                "Never delegate ordinary conversation, quotations, negations or thanks alone.")
                 await ws.send_json({"type": "session.start", "session": {
                     "model": "gpt-live-1.2", "store": False,
                     "audio": {"format": {"type": "audio/pcm", "rate": RATE}},
@@ -275,11 +278,11 @@ class LiveCall:
             self.state = State.ACTIVE
             self.idle_at = self.clock() + IDLE_SECONDS
             match ready:
-                case {"session": {"id": str(call_id)}} if self.classifier and call_id.strip():
-                    self.end_check = EndCheck(call_id, self.classifier)
+                case {"session": {"id": str(call_id)}} if call_id.strip():
+                    self.end_check = EndCheck(self.request_end)
             async with asyncio.TaskGroup() as group:
                 player = group.create_task(self._play())
-                await self._stream(client, ws, wake)
+                await self._stream(ws, wake)
                 drain = group.create_task(self._drain(player))
                 if self.end_requested:
                     await asyncio.wait({drain}, timeout=self.idle_at - self.clock())
@@ -288,11 +291,9 @@ class LiveCall:
                     while (await ws.receive_json()).get("type") != "session.closed":
                         pass
 
-    async def _stream(self, client: aiohttp.ClientSession, ws: aiohttp.ClientWebSocketResponse, wake: LiveWake) -> None:
+    async def _stream(self, ws: aiohttp.ClientWebSocketResponse, wake: LiveWake) -> None:
         tasks = [asyncio.create_task(self._upload(ws)), asyncio.create_task(self._read(ws)),
                  asyncio.create_task(self._watch(wake))]
-        if self.end_check:
-            tasks.append(asyncio.create_task(self.end_check.run(client, self.request_end)))
         if self.hooks is not None:
             self._context_task = asyncio.create_task(self._send_context(ws))
             self._hook("opened", LivePort(self))
@@ -301,8 +302,7 @@ class LiveCall:
             for task in done:
                 task.result()
         finally:
-            self.state = State.CLOSING
-            self._stop_context()
+            self._stop_input()
             if self._context_task:
                 tasks.append(self._context_task)
             for task in tasks:
@@ -336,23 +336,25 @@ class LiveCall:
             finally:
                 self._sending = None
 
+    def _provider_event(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "session.closed" or (kind == "error" and not self._rejected_context(event)):
+            raise ConnectionError("live session ended")
+        if self.state is not State.ACTIVE:
+            return
+        if kind == "session.delegation.created":
+            self._ack_hold_until = self.clock() + ACK_HOLD_SECONDS
+            if self._sending and not self._sending.expired():
+                self._sending.reschedule(0)
+        if self.end_check:
+            self.end_check.receive(event)
+        self._hook("event", event)
+
     async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
             event = await ws.receive_json()
-            if event.get("type") == "error" and self._rejected_context(event):
-                self._hook("event", event)
-                continue
-            if event.get("type") in ("error", "session.closed"):
-                raise ConnectionError("live session ended")
             if event.get("type") != "session.output_audio.delta":
-                if self.state is State.ACTIVE:
-                    if event.get("type") == "session.delegation.created":
-                        self._ack_hold_until = self.clock() + ACK_HOLD_SECONDS
-                        if self._sending and not self._sending.expired():
-                            self._sending.reschedule(0)
-                    if self.end_check:
-                        self.end_check.receive(event)
-                    self._hook("event", event)
+                self._provider_event(event)
                 continue
             pcm = base64.b64decode(event["delta"], validate=True)
             if not pcm or len(pcm) % 2:
@@ -384,7 +386,7 @@ class LiveCall:
         while self.state is State.ACTIVE:
             now = self.clock()
             if now >= self.idle_at:
-                self.state = State.CLOSING
+                self._stop_input()
                 return
             if now - self.last_mic >= 2 or self.lease.eof:
                 raise ConnectionError("microphone stalled")

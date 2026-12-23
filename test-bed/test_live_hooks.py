@@ -1,12 +1,11 @@
 """Optional LiveCall callbacks on a loopback connection."""
 
 import asyncio
-import json
 import time
 from unittest.mock import patch
 
 import test_live
-from satellite_gateway import live
+from satellite_gateway import live, live_end
 
 
 class Watcher:
@@ -16,6 +15,7 @@ class Watcher:
 
     def __init__(self):
         self.mics, self.events, self.closes = [], [], 0
+        self.delegated = asyncio.Event()
 
     def opened(self, port):
         self.port = port
@@ -25,6 +25,8 @@ class Watcher:
 
     def event(self, event):
         self.events.append(event)
+        if event['type'] == 'session.delegation.created':
+            self.delegated.set()
 
     def closed(self):
         self.closes += 1
@@ -59,12 +61,12 @@ class Hooks(test_live.CallFixture):
     async def context(self, text='A short hint.', **kw):
         self.assertTrue(self.lease.live_call.hooks.port.append_context(text, **kw))
 
-    def test_classifier_and_context_together(self):
+    def test_goodbye_and_context_together(self):
         asyncio.run(asyncio.wait_for(self.together(), 10))
 
     async def together(self):
         watcher = Watcher()
-        async with self.connected(local=True):
+        async with self.connected():
             seen = self.hooks(watcher)
             await self.start()
             call = self.lease.live_call
@@ -79,15 +81,14 @@ class Hooks(test_live.CallFixture):
             self.assertEqual(watcher.mics, [bytes(320), mic])
             await self.transcript('Goodbye.', 100, 400)
             await self.delegate('bye', 500)
-            evidence = await self.request('bye', 'Goodbye.')
+            await watcher.delegated.wait()
             self.assertEqual([e['type'] for e in watcher.events],
                              ['session.input_transcript.delta', 'session.delegation.created'])
             await self.context('during acknowledgment')
             self.send_mic(mic)
             await self.expect_mic(mic)
             self.assertEqual(call.context_dropped, 1)
-            self.answer(json.dumps({**evidence, 'intent': 'farewell'}))
-            await self.device_event('pause-satellite')
+            await self.await_dismissal()
             self.assertFalse(watcher.port.append_context('after the end was requested'))
             self.assertEqual(await self.received.get(), {'type': 'session.close'})
             await self.device_event('run-satellite')
@@ -212,47 +213,72 @@ class Hooks(test_live.CallFixture):
         asyncio.run(asyncio.wait_for(self.holding(), 10))
 
     async def holding(self):
-        """No classifier: only the clock window protects a spoken acknowledgment."""
         watcher = Watcher()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        send = live.aiohttp.ClientWebSocketResponse.send_json
+
+        async def block_append(ws, event):
+            if event['type'] == 'session.thinking.append':
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            await send(ws, event)
+
         async with self.connected():
             self.hooks(watcher)
             await self.start()
             call = self.lease.live_call
             now = [100.0]
             call.clock = lambda: now[0]
-            await self.ws.send_json({'type': 'session.delegation.created', 'event_id': 'd', 'offset_ms': 10,
-                                     'delegation': {'type': 'delegation', 'id': 'job', 'target': 'client'}})
-            await asyncio.sleep(0.1)
+            with patch.object(live.aiohttp.ClientWebSocketResponse, 'send_json', block_append), \
+                    patch.object(live, 'HOOK_BUDGET_SECONDS', 5):
+                await self.context('in flight')
+                await started.wait()
+                await self.delegate('job', 10)
+                await watcher.delegated.wait()
+                await asyncio.wait_for(cancelled.wait(), 1)
+            with patch.object(live.SileroVad, 'is_speech', return_value=True):
+                self.send_mic(bytes(320))
+                await self.expect_mic(bytes(320))
             await self.context('inside the window')
             self.send_mic(bytes(320))
             await self.expect_mic(bytes(320))
-            self.assertEqual(call.context_dropped, 1)
+            self.assertEqual(call.context_dropped, 2)
             now[0] += live.ACK_HOLD_SECONDS + 0.1
             await self.context('after the window')
             self.send_mic(bytes(320))
             self.assertEqual((await self.received.get())['content'], 'after the window')
             await self.expect_mic(bytes(320))
-            self.assertEqual(call.context_dropped, 1)
+            self.assertEqual(call.context_dropped, 2)
 
     def test_context_waits_while_an_end_decision_is_pending(self):
         asyncio.run(asyncio.wait_for(self.waiting(), 10))
 
     async def waiting(self):
-        """The clock window is over but the classifier has not answered: still no append."""
         watcher = Watcher()
-        async with self.connected(local=True):
+        async with self.connected():
             self.hooks(watcher)
             await self.start()
             call = self.lease.live_call
-            await self.transcript('Goodbye.', 100, 400)
+            now = time.monotonic()
+            call.clock = lambda: now
             await self.delegate('bye', 500)
-            await self.request('bye', 'Goodbye.')
-            call._ack_hold_until = float('-inf')
-            self.assertTrue(call.end_check.pending)
+            await watcher.delegated.wait()
+            now += live.ACK_HOLD_SECONDS + 0.1
             await self.context('while the decision is pending')
             self.send_mic(bytes(320))
             await self.expect_mic(bytes(320))
             self.assertEqual(call.context_dropped, 1)
+            await asyncio.sleep(live_end.ARRIVAL_SECONDS + 0.1)
+            await self.transcript('Goodbye.', 100, 400)
+            await self.context('after expiry')
+            self.assertEqual((await self.received.get())['content'], 'after expiry')
+            await asyncio.sleep(live_end.ARRIVAL_SECONDS + 0.1)
+            self.send_mic(bytes(320))
+            await self.expect_mic(bytes(320))
 
     def test_refused_append_does_not_end_the_call(self):
         asyncio.run(asyncio.wait_for(self.refused_append(), 10))

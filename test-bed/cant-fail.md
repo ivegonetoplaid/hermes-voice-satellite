@@ -58,9 +58,9 @@ Harm: The gateway records a private conversation, drops audio, or keeps a sessio
 Where: satellite_gateway/live.py, _provider()
 Where: satellite_gateway/live.py, _device()
 Where: satellite_gateway/live.py, _play()
-Where: satellite_gateway/live_end.py, decide()
-Where: satellite_gateway/live_end.py, _decision()
-Where: satellite_gateway/live_end.py, _evidence()
+Where: satellite_gateway/live_end.py, receive()
+Where: satellite_gateway/live_end.py, _finish()
+Where: satellite_gateway/live_end.py, closing_phrase()
 
 Check: `test_live.py` runs the wake router and a local WebSocket peer. It checks that the gateway
 requests no storage, sends the mic during playback, preserves rate conversion across deltas,
@@ -68,7 +68,16 @@ drains the farewell, and stops on idle, mute, or link loss. It checks that detec
 input speech extends the call but noise and nonzero playback do not. At idle, the
 gateway requests closure without waiting for the speaker.
 
-The loopback completion server must receive only a delegated closing candidate, never a key
-or audio. It must not receive a storage request or tools. Only a matching structured reply
-for the current call, delegation, and caller quote can end the call. A late reply after a
-correction must leave the microphone open.
+Only a fresh client delegation and a matching whole caller phrase can trigger spoken
+dismissal. A delayed or split transcript can complete the pair. Gratitude, quoted words,
+corrections, new speech, and stale or superseded requests must leave the microphone open.
+
+## hooks
+
+Harm: Optional context interrupts an acknowledgment, stalls audio, or outlives its call.
+
+Where: satellite_gateway/live.py, _holding_ack()
+Where: satellite_gateway/live.py, _send_context()
+
+Check: `test_live_hooks.py` blocks and rejects appends during microphone delivery,
+checks the acknowledgment window, and verifies cleanup even after detachment.

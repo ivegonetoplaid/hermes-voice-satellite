@@ -35,12 +35,14 @@ FAULTS = (
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if chunk.audio:', 'idle'),
     ('call', LIVE, 'if vad.is_speech(chunk.audio, RATE):', 'if False:', 'speech_extends_call'),
     ('call', LIVE, 'self.audible_until = self.output_until', 'self.idle_at = self.output_until + IDLE_SECONDS', 'idle'),
-    ('call', END, '"store": False', '"store": True', 'dismissal'),
-    ('call', END, 'if not CLOSING.fullmatch(" ".join(words)):', 'if not words:', 'duplex'),
-    ('call', END, 'if decision == {**asdict(evidence), "intent": intent.value}:',
-     'if decision.get("intent") == intent.value:', 'refused_decisions'),
-    ('call', END, 'if intent is not None and self.pending is pending and not self.text:',
-     'if intent is not None:', 'late_decision'),
+    ('call', END, 'ARRIVAL_SECONDS = 1.2', 'ARRIVAL_SECONDS = 0.25', 'delayed_goodbye'),
+    ('call', END, 'CLOSING.fullmatch(phrase)', 'CLOSING.match(phrase)', 'refused_decisions'),
+    ('call', END, '"target": "client"', '"target": _', 'refused_decisions'),
+    ('call', END, 'key not in self.seen', 'True', 'refused_decisions'),
+    ('call', END, 'self.end_ms <= self.previous_offset_ms', 'False', 'refused_decisions'),
+    ('call', END, 'self.offset_ms - self.end_ms', '0', 'refused_decisions'),
+    ('call', LIVE, 'self.end_check.caller_spoke()', 'pass', 'late_decision'),
+    ('hooks', LIVE, 'self.clock() < self._ack_hold_until', 'False', 'context_waits_out_a_delegation_acknowledgment'),
 )
 GATEWAY = Path('satellite_gateway/satellite.py')
 
@@ -111,6 +113,8 @@ def injected_faults(tree):
             case = f'test-bed/test_continuous.py::LeaseTests::test_{test}'
         elif spot == 'call':
             case = f'test-bed/test_live.py::Calls::test_{test}'
+        elif spot == 'hooks':
+            case = f'test-bed/test_live_hooks.py::Hooks::test_{test}'
         result = run(tree, '-m', 'pytest', '-q', '--junitxml=fault.xml', case)
         path.write_text(source)
         failure = ElementTree.parse(tree / 'fault.xml').find('.//failure')

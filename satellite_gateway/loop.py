@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 # The current conversation id, remembered across restarts. Without this, a restart falls back to the
 # base id, which may be the very session carrying a stale, self-reinforcing claim (see the project
@@ -84,8 +84,7 @@ from satellite_gateway.config import (CAPTURE_ACTIVATION_SECONDS, GATEWAY_BASE_U
 from satellite_gateway.endpointing import Endpointer, EndpointResult
 from satellite_gateway.gateway import VoiceGateway, VoiceGatewayError, read_api_key
 from satellite_gateway.lease import LeasedSatellite
-from satellite_gateway.live import LiveCall, make_hooks
-from satellite_gateway.live_end import LocalClassifier
+from satellite_gateway.live import LiveCall, LiveInfo, make_hooks
 from satellite_gateway.satellite import SatelliteClient
 
 _LOGGER = logging.getLogger("satellite_gateway.loop")
@@ -177,7 +176,7 @@ class TurnStats:
 
 
 class VoiceLoop:
-    live_hooks = None  # optional: callable(LiveInfo) -> hooks for one LiveCall; see LiveCall
+    live_hooks: Callable[[LiveInfo], object] | None = None
 
     def __init__(self, *, satellite_host: str = SATELLITE_HOST,
                  satellite_port: int = SATELLITE_PORT,
@@ -1510,10 +1509,7 @@ class VoiceLoop:
                     return stats
                 self.turn_started_at = time.monotonic()
                 try:
-                    from satellite_gateway.config import LIVE_END_MODEL, LIVE_END_PORT
-
-                    classifier = LocalClassifier.configured(LIVE_END_PORT, LIVE_END_MODEL)
-                    await LiveCall(self.sat, classifier, make_hooks(self.live_hooks, self.sat)).run(detection)
+                    await LiveCall(self.sat, hooks=make_hooks(self.live_hooks, self.sat)).run(detection)
                 except Exception as exc:
                     # Transport exceptions can include headers or provider payloads.
                     _LOGGER.warning("Live audio stopped (%s)", type(exc).__name__)
