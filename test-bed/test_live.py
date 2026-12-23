@@ -3,13 +3,18 @@
 import asyncio
 import base64
 import ctypes as C
+import importlib.util
 import json
 import os
+import pathlib
 import time
+import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
+import aiohttp
 from aiohttp import web
 from wyoming.event import async_read_event
 
@@ -379,3 +384,198 @@ class Calls(LiveDevice):
             self.send_mic(bytes(320))
             await self.device_event('ping')
             await self.expect_mic(bytes(320))
+
+    async def closing(self, how):
+        """Play a farewell, end the call as `how`, and return the order of what the gateway did."""
+        log, closed, waited = [], asyncio.Event(), asyncio.Event()
+        send_json = aiohttp.ClientWebSocketResponse.send_json
+
+        async def spy_send_json(ws, data, *args, **kwargs):
+            if data.get('type') == 'session.close':
+                log.append('close')
+                closed.set()
+            return await send_json(ws, data, *args, **kwargs)
+
+        class Played(asyncio.Event):
+            async def wait(self):
+                log.append('wait')
+                waited.set()
+                return await super().wait()
+
+        with patch.object(aiohttp.ClientWebSocketResponse, 'send_json', spy_send_json):
+            async with self.connected():
+                await self.start()
+                call = self.lease.live_call
+                call.played = Played()
+                now = [time.monotonic()]
+                call.clock = lambda: now[0]
+                await self.output(b'\x0c\x00' * 160)
+                await self.device_event('audio-start')
+                await self.device_event('audio-chunk')
+                if how == 'dismissal':
+                    self.assertTrue(call.request_end(live.EndRequest.HANG_UP))
+                    await self.device_event('pause-satellite')
+                    now[0] += 11
+                else:
+                    now[0] = call.idle_at
+                    await self.device_event('pause-satellite')
+                await self.device_event('audio-stop')
+                # Every wait below ends on a gateway action, so a missing action cannot be mistaken for a pause.
+                if how == 'dismissal':
+                    seen = {asyncio.ensure_future(waited.wait()), asyncio.ensure_future(closed.wait())}
+                    await asyncio.wait(seen, return_when=asyncio.FIRST_COMPLETED)
+                    for task in seen:
+                        task.cancel()
+                    self.assertEqual(log, ['wait'], 'the call closed before the device reported played')
+                else:
+                    try:
+                        await asyncio.wait_for(closed.wait(), 2)
+                    except TimeoutError:
+                        self.fail('an idle closure waited for the device to report played')
+                output = (C.c_int32 * len(self.ring))()
+                self.assertGreater(self.lib.wy_session_playback_read(self.session, output, C.sizeof(output)), 0)
+                log.append('played')
+                self.assertEqual(self.lib.wy_session_send_played(self.session, self.link.write_fn, None), 0)
+                self.flush()
+                await self.disconnected.wait()
+                await self.device_event('run-satellite')
+                await self.turn
+                return log
+
+    def test_dismissal_closes_after_played(self):
+        self.assertEqual(asyncio.run(asyncio.wait_for(self.closing('dismissal'), 6)), ['wait', 'played', 'close'])
+
+    def test_idle_closes_before_played(self):
+        log = asyncio.run(asyncio.wait_for(self.closing('idle'), 6))
+        self.assertLess(log.index('close'), log.index('played'))
+
+    def test_dropped_events_end_the_call(self):
+        asyncio.run(asyncio.wait_for(self.dropped(), 8))
+
+    async def dropped(self):
+        async with self.connected():
+            await self.start()
+            now = time.monotonic()
+            self.lease.live_call.clock = lambda: now  # no renewal or idle deadline can end the call first
+            self.lease.connection.stats.events_dropped += 1
+            for _ in range(3):
+                self.send_mic(bytes(320))
+
+            async def until_pause():
+                while (await async_read_event(self.reader)).type != 'pause-satellite':
+                    pass
+            try:
+                await asyncio.wait_for(until_pause(), 3)
+            except TimeoutError:
+                self.fail('a dropped event did not end the call while microphone frames continued')
+            await self.disconnected.wait()
+            while not self.received.empty():
+                self.assertNotEqual(self.received.get_nowait()['type'], 'session.input_audio.append')
+
+
+class Virtual:
+    """A clock that moves only when the call under test sleeps, and stands in for asyncio inside live."""
+
+    def __init__(self, limit=30.0, tick=None):
+        self.now, self.limit, self.tick = 0.0, limit, tick
+
+    def __call__(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, seconds):
+        self.now += seconds
+        if self.now > self.limit:
+            raise AssertionError(f'still waiting after {self.limit} seconds')
+        if self.tick:
+            self.tick()
+        await asyncio.sleep(0)
+
+
+class Timing(unittest.TestCase):
+    def call(self, clock):
+        sent = []
+
+        async def send(event):
+            sent.append((event.type, clock.now))
+
+        async def pause():
+            pass
+
+        call = live.LiveCall(SimpleNamespace(out_format=lambda: (live.RATE, 2, 1), send=send, pause=pause))
+        call.clock = clock
+        return call, sent
+
+    def test_burst_is_paced_cumulatively(self):
+        async def play():
+            clock = Virtual()
+            call, sent = self.call(clock)
+            for _ in range(50):
+                call.speaker.put_nowait(b'\x01\x01' * (live.FRAME_BYTES // 2))
+            call.speaker.put_nowait(None)
+            with patch.object(live, 'asyncio', clock):
+                await call._play()
+            return [at for kind, at in sent if kind == 'audio-chunk']
+
+        times = asyncio.run(play())
+        frame = live.FRAME_BYTES / (2 * live.RATE)
+        self.assertEqual(len(times), 50)
+        for index, at in enumerate(times):
+            self.assertLessEqual((index + 1) * frame - at, 0.1 + frame + 1e-6, f'frame {index} went out too early')
+        self.assertGreaterEqual(times[-1], 50 * frame - 0.1 - frame - 1e-6)
+
+    def test_farewell_is_bounded_apart_from_idle(self):
+        async def farewell(endless):
+            clock = Virtual()
+            call, _ = self.call(clock)
+            call.state, call.idle_at = live.State.ACTIVE, live.IDLE_SECONDS
+            self.assertTrue(call.request_end(live.EndRequest.FAREWELL))
+            if endless:
+                call.audible_until = clock.now
+                clock.tick = lambda: setattr(call, 'audible_until', clock.now + 0.5)
+            with patch.object(live, 'asyncio', clock):
+                await call._watch(None)
+            return clock.now
+
+        self.assertAlmostEqual(asyncio.run(farewell(False)), 1, delta=0.06)  # the quiet gap
+        self.assertAlmostEqual(asyncio.run(farewell(True)), 10, delta=0.06)  # the ceiling on endless audio
+
+
+class Opt(unittest.TestCase):
+    def opt_in(self, **env):
+        spec = importlib.util.spec_from_file_location('config_probe', config.__file__)
+        probe = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, env), patch.object(pathlib.Path, 'read_text', side_effect=FileNotFoundError):
+            if not env:
+                os.environ.pop('VOICE_CONTINUOUS_AUDIO', None)
+            spec.loader.exec_module(probe)
+        return probe.CONTINUOUS_AUDIO
+
+    def test_off_unless_set(self):
+        self.assertIs(self.opt_in(), False)
+        self.assertIs(self.opt_in(VOICE_CONTINUOUS_AUDIO=''), False)
+        self.assertIs(self.opt_in(VOICE_CONTINUOUS_AUDIO='1'), True)
+
+
+class Endpoint(unittest.TestCase):
+    def test_production_socket(self):
+        async def connect():
+            dialled = []
+
+            async def refuse(client, url, **kwargs):
+                dialled.append((url, kwargs))
+                raise ConnectionError('offline')
+
+            with patch.dict(os.environ, OPENAI_API_KEY='offline'), \
+                    patch.object(aiohttp.ClientSession, 'ws_connect', refuse):
+                with self.assertRaises(ConnectionError):
+                    await live.LiveCall(SimpleNamespace())._provider(None)
+            return dialled
+
+        (url, kwargs), = asyncio.run(connect())
+        parts = urlsplit(str(url))
+        self.assertEqual((parts.scheme, parts.hostname, parts.port, parts.path, parts.query, parts.fragment),
+                         ('wss', 'api.openai.com', None, '/v1/live/sessions', '', ''))
+        self.assertEqual(kwargs['headers'], {'Authorization': 'Bearer offline'})
