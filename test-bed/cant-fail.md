@@ -62,11 +62,16 @@ Where: satellite_gateway/live_end.py, receive()
 Where: satellite_gateway/live_end.py, _finish()
 Where: satellite_gateway/live_end.py, closing_phrase()
 
-Check: `test_live.py` runs the wake router and a local WebSocket peer. It checks that the gateway
-requests no storage, sends the mic during playback, preserves rate conversion across deltas,
-drains the farewell, and stops on idle, mute, or link loss. It checks that detected
-input speech extends the call but noise and nonzero playback do not. At idle, the
-gateway requests closure without waiting for the speaker.
+Check: `test_live_wake.py` verifies that both sides must opt in to continuous audio.
+When two devices claim a wake, the stronger second claim wins and the gateway rearms the loser.
+A mismatched pong opens no provider connection. The next wake sends fresh audio instead of the buffered sample.
+
+`test_live.py` runs the wake router and a local WebSocket peer. It checks that the gateway
+requests no storage, sends the mic during playback, and preserves rate conversion across deltas.
+It checks frame order within a single delta and bounds early and late sends during a burst.
+Detected input speech extends the call. Noise and nonzero playback do not.
+Mute or link loss ends the call. The gateway normally waits for `played` after a farewell.
+At idle it requests closure without waiting for `played`, even during dismissal.
 
 Only a fresh client delegation and a matching whole caller phrase can trigger spoken
 dismissal. A delayed or split transcript can complete the pair. Gratitude, quoted words,

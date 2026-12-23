@@ -207,6 +207,12 @@ class Calls(CallFixture):
             await self.output(b'\x0c\x00' * 160)
             last = await self.device_event('audio-chunk')
             self.assertEqual(last.payload, b'\x0c\x00' * 480)
+            markers = (b'\x03\x00', b'\x09\x00', b'\x0d\x00')
+            await self.output(b''.join(sample * 320 for sample in markers))
+            for sample in markers:
+                chunk = await self.device_event('audio-chunk')
+                self.assertEqual(len(chunk.payload), 1920)
+                self.assertEqual(chunk.payload[-2:], sample)
             await self.drain()
             self.assertEqual(call.state, live.State.CLOSED)
             self.assertFalse(call.request_end(live.EndRequest.HANG_UP))
@@ -408,10 +414,10 @@ class Calls(CallFixture):
                 await self.output(b'\x0c\x00' * 160)
                 await self.device_event('audio-start')
                 await self.device_event('audio-chunk')
-                if how == 'dismissal':
+                if how != 'idle':
                     self.assertTrue(call.request_end(live.EndRequest.HANG_UP))
                     await self.device_event('pause-satellite')
-                    now[0] += 11
+                    now[0] = call.idle_at if how == 'idle-during-dismissal' else now[0] + 11
                 else:
                     now[0] = call.idle_at
                     await self.device_event('pause-satellite')
@@ -424,9 +430,12 @@ class Calls(CallFixture):
                     self.assertEqual(log, ['wait'], 'the call closed before the device reported played')
                 else:
                     try:
-                        await asyncio.wait_for(closed.wait(), 2)
+                        event = await asyncio.wait_for(self.received.get(), 0.5)
                     except TimeoutError:
                         self.fail('an idle closure waited for the device to report played')
+                    self.assertEqual(event, {'type': 'session.close'})
+                    if how == 'idle-during-dismissal':
+                        return log
                 output = (C.c_int32 * len(self.ring))()
                 self.assertGreater(self.lib.wy_session_playback_read(self.session, output, C.sizeof(output)), 0)
                 log.append('played')
@@ -443,6 +452,9 @@ class Calls(CallFixture):
     def test_idle_closes_before_played(self):
         log = asyncio.run(asyncio.wait_for(self.closing('idle'), 6))
         self.assertLess(log.index('close'), log.index('played'))
+
+    def test_idle_preempts_dismissal_without_played(self):
+        asyncio.run(asyncio.wait_for(self.closing('idle-during-dismissal'), 6))
 
     def test_dropped_events_end_the_call(self):
         asyncio.run(asyncio.wait_for(self.dropped(), 8))
@@ -516,8 +528,8 @@ class Timing(unittest.TestCase):
         frame = live.FRAME_BYTES / (2 * live.RATE)
         self.assertEqual(len(times), 50)
         for index, at in enumerate(times):
-            self.assertLessEqual((index + 1) * frame - at, 0.1 + frame + 1e-6, f'frame {index} went out too early')
-        self.assertGreaterEqual(times[-1], 50 * frame - 0.1 - frame - 1e-6)
+            self.assertGreaterEqual(at, index * frame - 0.1 - 1e-6, f'frame {index} went out too early')
+            self.assertLessEqual(at, index * frame + 1e-6, f'frame {index} went out too late')
 
     def test_farewell_is_bounded_apart_from_idle(self):
         async def farewell(endless):
