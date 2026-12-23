@@ -48,6 +48,7 @@ class Pairing(unittest.IsolatedAsyncioTestCase):
         check.receive(first)
         check.receive(first)
         check.receive(words(' ya!', 1780, 2220))
+        check.receive(words('Extra context', 2400, 2400))
         await asyncio.sleep(1.4)
         self.assertEqual(ended, [EndRequest.FAREWELL])
 
@@ -55,13 +56,15 @@ class Pairing(unittest.IsolatedAsyncioTestCase):
         ended = []
         for prefix, output in (
             ('Do not', words('Uh-huh.', 920, 1320, 'output')),
+            ('Do not...', words('Uh-huh.', 920, 1320, 'output')),
+            ('Don’t!', words('Okay.', 920, 1320, 'output')),
             ('What time is it?', words('Seven.', 650, 1320, 'output')),
             ('What time is it?', words('Seven.', 920, 1700, 'output')),
             ('What time is it?', words('Context', 920, 920, 'output')),
             ('What time is it?', words(' ', 920, 1320, 'output')),
             ('What time is it?', {'type': 'session.output_audio.delta', 'delta': 'AAAA'}),
         ):
-            check = EndCheck(lambda intent, case=output: ended.append(case) or True)
+            check = EndCheck(lambda intent, case=(prefix, output): ended.append(case) or True)
             check.receive(words(prefix, 50, 800))
             check.receive(output)
             check.receive(words(' hang up.', 1640, 2220))
