@@ -71,6 +71,8 @@ gateway requests closure without waiting for the speaker.
 Only a fresh client delegation and a matching whole caller phrase can trigger spoken
 dismissal. A delayed or split transcript can complete the pair. Gratitude, quoted words,
 corrections, new speech, and stale or superseded requests must leave the microphone open.
+`test_live_end.py` checks short spoken replies between caller fragments, delayed
+delegations, replayed text, and a correction just after the arrival window.
 
 ## hooks
 

@@ -292,11 +292,18 @@ Spoken dismissal depends on provider events and supported English phrases.
 The gateway asks GPT-Live to [delegate](https://developers.openai.com/api/docs/guides/live-delegation)
 only when the caller wants to leave. It requires both a client delegation and a
 recent caller transcript that matches a whole closing phrase on the same connection.
-Live has no transcript-done event. Fragments can arrive before the delegation or
-up to 1.2 seconds after it. The gateway
-allows at least 0.3 seconds after the last fragment for corrections. New speech or
-a newer delegation cancels the pending decision. If either event is missing or the
-phrase does not match, the idle timer still applies.
+Live has no transcript-done event. The gateway normally joins caller fragments
+up to one second apart. It can separate a dismissal from a previous sentence
+if the sentence ends in punctuation and the assistant speaks entirely in the gap.
+It checks the transcript timestamps and keeps trailing negations such as "do not".
+Assistant words alone never end a call.
+
+The last caller fragment must end within three seconds before the delegation on
+the Live timeline. It can arrive up to three seconds before the delegation or
+1.2 seconds after it. The gateway allows at least 0.3 seconds for corrections
+after the last fragment. This wait does not count against the age limit.
+New speech or a newer delegation cancels the pending decision. If either event
+is missing or the phrase does not match, the idle timer still applies.
 
 An accepted decision stops the microphone. The [primary WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
 has no audio-finished event. The gateway allows a one-second quiet gap for final audio,
