@@ -384,7 +384,6 @@ static int locked_send(wy_session *session, wy_write_fn write_fn, void *ctx,
     return WY_OK;
 }
 
-/* Stream transitions and frames share the writer lock. No mic bytes follow the stop marker. */
 static int stop_locked(wy_session *session, wy_write_fn write_fn, void *ctx) {
     if (!session->streaming) return WY_OK;
     session->stream_frames = 0;

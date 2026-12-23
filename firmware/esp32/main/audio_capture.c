@@ -77,7 +77,10 @@ static struct {
 } capture;
 
 #ifdef CONTINUOUS_AUDIO
-/* The I2C read runs outside both audio tasks and outside the session writer lock. */
+static void invalidate_mute_sample(wy_session *session, wy_write_fn write, void *user) {
+    wy_session_check_mute(session, esp_timer_get_time(), NULL, 0, write, user);
+}
+
 static void monitor_mute(void *unused) {
     (void)unused;
     const uint8_t read_gpo[] = {XVF_I2C_RESID_GPO, 0x80, 6};
@@ -232,7 +235,6 @@ static void capture_task_fn(void *argument) {
             vTaskDelay(cap_delay_ms(5));
         }
     }
-    /* After publishing exit the task must not touch the link or I2S channel again. */
     capture.running = 0;
     vTaskDelete(NULL);
 }
@@ -240,7 +242,6 @@ static void capture_task_fn(void *argument) {
 int audio_capture_start(void *session, void *user,
                         int (*write)(void *, const void *, size_t)) {
     if (!session || !write) return -1;
-    /* Join the old monitor after an I2S error before replacing the link pointers. */
     if (capture.running) return 0;
     if (capture.monitor_done) audio_capture_stop();
     capture.session = session;
@@ -300,8 +301,7 @@ int audio_capture_start(void *session, void *user,
 
     capture.stopping = 0;
 #ifdef CONTINUOUS_AUDIO
-    /* A restarted pump must not inherit a previous monitor's clear reading. */
-    wy_session_check_mute(session, esp_timer_get_time(), NULL, 0, write, user);
+    invalidate_mute_sample(session, write, user);
 #endif
     wake_detector_start(session, user, write);
     /* Fresh filter state for a fresh hardware stream. capture_decim is file-static and holds the
@@ -347,7 +347,6 @@ void audio_capture_stop(void) {
      * task may still be inside the read, and deleting a channel mid-read is a use-after-free. */
     if (capture.rx)
         i2s_channel_disable(capture.rx);
-    /* The transport is already closed. Never delete a task holding the writer mutex. */
     while (capture.running) vTaskDelay(cap_delay_ms(10));
     if (capture.rx) {
         i2s_del_channel(capture.rx);

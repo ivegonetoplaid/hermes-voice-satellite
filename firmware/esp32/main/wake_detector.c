@@ -75,7 +75,6 @@ static struct {
     int queue_stall_logged; /* report each stall episode once, not once per frame */
 
     int prev_streaming;     /* to detect the 1->0 stream-end edge that starts the cooldown */
-    /* The classic test hook passes one detection from the console to the capture task. */
     atomic_int force_fire;
 } wd;
 
@@ -145,7 +144,7 @@ static int scorer_setup(void) {
  * model -- or if the interpreter refused to start -- this is deterministic and
  * sub-threshold (0.0), so the detector is armed-but-mute on real audio and
  * never runs a garbage scorer (D3's safety property).
- * Only classic builds allow the provisioning console to inject a crossing. */
+ */
 static float score_frame(void *user, const int16_t *mono, size_t n) {
     (void)user;
     float score = 0.0f;

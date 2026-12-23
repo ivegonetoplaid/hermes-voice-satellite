@@ -33,7 +33,7 @@ typedef struct {
 
 typedef struct {
     atomic_int state;
-    atomic_int streaming; /* Link teardown can revoke capture without waiting for a blocked writer. */
+    atomic_int streaming;
     uint32_t stream_frames;   /* chunks forwarded on this stream; bounds it (WY_STREAM_MAX_FRAMES) */
     atomic_int paused;    /* 1 after pause-satellite; run-satellite clears it */
     char device_id[65];
@@ -85,7 +85,6 @@ typedef struct {
      * announces nothing. */
     void (*phase_notify)(void *user, int phase);
     void *phase_user;
-    /* Installed before registration. Only the writer lock protects the lease and mute sample. */
     int64_t (*now_us)(void);
     unsigned wake_id;
     unsigned renewal;

@@ -145,6 +145,20 @@ device over a lost link.)
 - Receive-body callers provide the correct buffer capacity. The generic read helper caps length at the payload bound; metadata callers additionally enforce the smaller metadata bound.
 - Plain Wyoming is trusted-network-only. No public plaintext listener.
 
+### Continuous capture
+
+For [continuous audio](../../README.md#continuous-audio), install the session clock
+before registration. The mute monitor timestamps each XVF3800 read before I2C
+starts, outside both audio tasks and the writer lock. On every capture start,
+invalidate the previous sample before starting the wake detector.
+
+The writer lock protects the lease and mute sample and orders microphone frames
+against `streaming-stopped`. Link teardown can clear `streaming` atomically
+without waiting for a blocked writer. Let tasks release the lock and exit on
+their own. Once capture clears `running`, it must not touch the link or I2S
+channel again. After an I2S error, join the old monitor before replacing the
+link pointers, even if capture has already exited.
+
 ## USB endpoint staging
 
 The development console accepts LF-terminated printable ASCII commands on the
